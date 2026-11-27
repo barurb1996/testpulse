@@ -1,0 +1,66 @@
+import type { AnalysisResult } from '../types.js'
+import { computeScore, MIN_TESTS, type ScoreResult } from '../scoring.js'
+
+export interface Summary {
+  filesScanned: number
+  totalIssues: number
+  critical: number
+  score: number
+  details: ScoreResult
+}
+
+export interface ReportOptions {
+  suppressed?: number
+  staleIgnoreFingerprints?: string[]
+  showFingerprints?: boolean
+}
+
+export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): Summary {
+  const totalIssues = results.reduce((acc, r) => acc + r.issues.length, 0)
+  const all = results.flatMap(r => r.issues)
+  const critical = all.filter(i => i.severity === 'critical').length
+  const warning = all.filter(i => i.severity === 'warning').length
+  const info = all.filter(i => i.severity === 'info').length
+  const details = computeScore({
+    tests: results.reduce((n, r) => n + (r.tests ?? 0), 0),
+    files: results.length,
+    cleanFiles: results.filter(r => r.issues.length === 0).length,
+    critical, warning, info
+  })
+  const score = details.score
+
+  console.log(`Scanned ${results.length} files\n`)
+
+  for (const result of results) {
+    if (result.issues.length === 0) continue
+    console.log(`  ${result.file}`)
+    for (const issue of result.issues) {
+      const icon = issue.severity === 'critical' ? '✗' : issue.severity === 'warning' ? '⚠' : 'ℹ'
+      const fp = opts.showFingerprints && issue.fingerprint ? ` · ${issue.fingerprint}` : ''
+      const cat = issue.category ? ` (${issue.category})` : ''
+      console.log(`    ${icon} [${issue.rule}${cat}${fp}] line ${issue.line}: ${issue.message}`)
+      if (issue.suggestion) console.log(`      → ${issue.suggestion}`)
+    }
+    console.log()
+  }
+
+  console.log(`Quality score: ${score}/100 (grade ${details.grade})`)
+  console.log(`  Tests analysed:        ${details.tests}${details.tests < MIN_TESTS ? ` (scored as if ${MIN_TESTS})` : ''}`)
+  console.log(`  Clean files:           ${details.cleanFilesPercent}% (${results.filter(r => r.issues.length === 0).length}/${results.length})`)
+  console.log(`  Findings per 100 tests: ${details.findingsPer100Tests} (${critical} critical, ${warning} warning, ${info} info)`)
+  if (critical > 0) {
+    console.log(`Critical issues: ${critical} — fix before merging`)
+  }
+
+  if (opts.suppressed && opts.suppressed > 0) {
+    console.log(`Suppressed via .testpulse/ignores.json: ${opts.suppressed}`)
+  }
+
+  if (opts.staleIgnoreFingerprints && opts.staleIgnoreFingerprints.length > 0) {
+    console.log(`\nStale ignores (no current issue matches these fingerprints — safe to delete):`)
+    for (const fp of opts.staleIgnoreFingerprints) console.log(`  · ${fp}`)
+  }
+
+  console.log()
+  return { filesScanned: results.length, totalIssues, critical, score, details }
+}
