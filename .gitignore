@@ -1,0 +1,27 @@
+node_modules
+dist
+.turbo
+.env
+.env.local
+*.log
+*.tsbuildinfo
+
+# Claude Code — project settings committed, local settings not
+.claude/settings.local.json
+
+# scratch conversation dump, not source of truth
+agent.txt
+
+.mcp.json
+.testpulse/cache/
+
+# local analysis output
+testpulse.sarif
+*.sarif
+
+# Claude Code: personal permissions, agents and instructions stay local
+.claude/
+CLAUDE.md
+
+# private local files, never published
+.local/
