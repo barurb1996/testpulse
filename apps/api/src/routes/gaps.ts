@@ -2,9 +2,11 @@ import { createHash } from 'crypto'
 import type { FastifyInstance } from 'fastify'
 import { and, eq, inArray } from 'drizzle-orm'
 import Anthropic from '@anthropic-ai/sdk'
+import { z } from 'zod'
 import { db } from '../db/index.js'
 import { projects, coverageTargets, runs, runEndpoints, gapSuggestions, projectDocs } from '../db/schema.js'
 import { requireAuth } from '../gate.js'
+import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH } from '../glob.js'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -69,18 +71,11 @@ interface EndpointCtx {
   docContext?: string
 }
 
-function globToRegex(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '__DS__')
-    .replace(/\*/g, '[^/]*')
-    .replace(/__DS__/g, '.*')
-  return new RegExp(`^${escaped}$`)
-}
-
-function pathMatchesAny(path: string, globs: RegExp[]): boolean {
-  return globs.some(g => g.test(path))
-}
+const gapAnalyzeSchema = z.object({
+  forceRefresh: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
+  blockedPaths: z.array(z.string().max(MAX_GLOB_LENGTH)).max(MAX_GLOBS).optional()
+})
 
 interface Suggestion {
   title: string
@@ -302,13 +297,10 @@ export async function gapsRoutes(app: FastifyInstance) {
 
   app.post('/api/projects/:slug/gap-analyze', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const body = (req.body ?? {}) as {
-      forceRefresh?: boolean
-      dryRun?: boolean
-      blockedPaths?: string[]
-    }
-    const { forceRefresh, dryRun } = body
-    const blockedGlobs = (body.blockedPaths ?? []).map(globToRegex)
+    const body = gapAnalyzeSchema.safeParse(req.body ?? {})
+    if (!body.success) { reply.code(400); return { error: 'invalid payload', details: body.error.flatten() } }
+    const { forceRefresh, dryRun } = body.data
+    const isBlocked = compileGlobs(body.data.blockedPaths ?? [])
 
     const apiKey = process.env.ANTHROPIC_API_KEY
     if (!apiKey && !dryRun) {
@@ -411,9 +403,7 @@ export async function gapsRoutes(app: FastifyInstance) {
       docContext: findRelevantDocContext(t)
     }))
 
-    const ctxs = blockedGlobs.length > 0
-      ? allCtxs.filter(c => !pathMatchesAny(c.path, blockedGlobs))
-      : allCtxs
+    const ctxs = allCtxs.filter(c => !isBlocked(c.path))
     const skippedByBlock = allCtxs.length - ctxs.length
 
     if (dryRun) {
