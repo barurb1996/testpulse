@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from 'path'
 import { execFileSync } from 'child_process'
-import { writeFileSync } from 'fs'
+import { realpathSync, writeFileSync } from 'fs'
 import { readFile } from 'fs/promises'
 import { scanAiAppCoverage } from './security/ai-app-coverage.js'
 import { analyseTools, listToolsHttp, listToolsStdio } from './mcp/audit.js'
@@ -97,15 +97,23 @@ function reportRoot(dir: string): string {
   }
 }
 
-function changedFileSet(ref: string, dir: string): Set<string> {
-  if (!/^[A-Za-z0-9_./~^@-]+$/.test(ref)) {
+/** The path with symlinks resolved, so the same file compares equal however it was reached. */
+function canonical(file: string): string {
+  try { return realpathSync.native(file) } catch { return path.resolve(file) }
+}
+
+/** A test for "is this analysed file among those changed since `ref`". */
+function changedSinceFilter(ref: string, dir: string): (file: string) => boolean {
+  if (!/^(?!-)[A-Za-z0-9_./~^@-]+$/.test(ref)) {
     console.error('--changed-since: invalid git ref')
     process.exit(2)
   }
   try {
     const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf-8' }).trim()
-    const diff = execFileSync('git', ['diff', '--name-only', '--diff-filter=ACMR', `${ref}...HEAD`], { cwd: top, encoding: 'utf-8' })
-    return new Set(diff.split('\n').filter(Boolean).map(f => path.resolve(top, f)))
+    // -z: otherwise git quotes and escapes non-ASCII file names, which then match nothing
+    const diff = execFileSync('git', ['diff', '--name-only', '-z', '--diff-filter=ACMR', `${ref}...HEAD`], { cwd: top, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 })
+    const changed = new Set(diff.split('\0').filter(Boolean).map(f => canonical(path.resolve(top, f))))
+    return file => changed.has(canonical(file))
   } catch (err) {
     console.error(`--changed-since failed (is "${ref}" fetched? CI needs fetch-depth: 0): ${err instanceof Error ? err.message.split('\n')[0] : err}`)
     process.exit(2)
@@ -165,7 +173,8 @@ async function runSecurityCoverage(args: string[]): Promise<void> {
       ? report.gaps.some(g => g.severity !== 'info')
       : false
   const belowMin = minCoverage !== undefined && report.coveragePct < minCoverage
-  if (blocking || belowMin) process.exit(1)
+  // exitCode, not exit(): exiting at once cuts off output still queued for a pipe
+  if (blocking || belowMin) process.exitCode = 1
 }
 
 function judgeSetup(label: string): { apiKey: string; model: string; baseUrl?: string } {
@@ -205,8 +214,8 @@ async function runJudge(args: string[]): Promise<void> {
   const outcome = await analyzeDirectory(dir, { skipIgnores: false })
   let candidates = outcome.results.filter(r => JUDGEABLE.test(r.file))
   if (changedSince) {
-    const changed = changedFileSet(changedSince, dir)
-    candidates = candidates.filter(r => changed.has(r.file))
+    const isChanged = changedSinceFilter(changedSince, dir)
+    candidates = candidates.filter(r => isChanged(r.file))
   }
   const skipped = Math.max(0, candidates.length - maxFiles)
   candidates = candidates.slice(0, maxFiles)
@@ -249,8 +258,8 @@ async function runJudge(args: string[]): Promise<void> {
     console.log(`Judge average: ${avg.toFixed(2)}/5 over ${all.length} test(s) · ${weak.length} weak (<=2)\n`)
   }
   // A gate must not pass because the judge could not run: any failed file is a tool error (exit 2), not a clean result.
-  if (judgeFailures > 0) { console.error(`judge: ${judgeFailures} file(s) could not be judged`); process.exit(2) }
-  if (minScore !== undefined && all.some(e => e.score < minScore)) process.exit(1)
+  if (judgeFailures > 0) { console.error(`judge: ${judgeFailures} file(s) could not be judged`); process.exitCode = 2 }
+  else if (minScore !== undefined && all.some(e => e.score < minScore)) process.exitCode = 1
 }
 
 async function runJudgeEval(args: string[]): Promise<void> {
@@ -307,7 +316,7 @@ async function runAiCoverage(args: string[]): Promise<void> {
   for (const c of report.covered) console.log(`  ✓ ${oneLine(c)}`)
   for (const g of report.gaps) console.log(`  ${g.severity === 'critical' ? '✗' : '⚠'} [${g.check}] (OWASP ${g.owasp}) ${oneLine(g.detail)}`)
   console.log()
-  if (failOn && report.gaps.some(g => g.severity === 'critical')) process.exit(1)
+  if (failOn && report.gaps.some(g => g.severity === 'critical')) process.exitCode = 1
 }
 
 async function runAuditMcp(args: string[]): Promise<void> {
@@ -354,7 +363,7 @@ async function runAuditMcp(args: string[]): Promise<void> {
   }
   if (findings.length === 0) console.log('  No findings.')
   console.log()
-  if (failOn && findings.some(f => f.severity === 'critical')) process.exit(1)
+  if (failOn && findings.some(f => f.severity === 'critical')) process.exitCode = 1
 }
 
 async function runIngestDocs(args: string[]): Promise<void> {
@@ -547,7 +556,8 @@ function parseAnalyseArgs(argv: string[]): AnalyseArgs {
 
 async function runAnalyse(argv: string[]): Promise<void> {
   const args = parseAnalyseArgs(argv)
-  const absolutePath = path.resolve(process.cwd(), args.path)
+  // resolved through symlinks, like the git root that report paths are made relative to
+  const absolutePath = canonical(path.resolve(process.cwd(), args.path))
 
   const machine = args.format !== 'text'
   // machine-readable output goes to stdout when no --output: keep logs on stderr
@@ -560,8 +570,8 @@ async function runAnalyse(argv: string[]): Promise<void> {
   const outcome = await analyzeDirectory(absolutePath, { skipIgnores: args.skipIgnores })
 
   if (args.changedSince) {
-    const changed = changedFileSet(args.changedSince, absolutePath)
-    outcome.results = outcome.results.filter(r => changed.has(r.file))
+    const isChanged = changedSinceFilter(args.changedSince, absolutePath)
+    outcome.results = outcome.results.filter(r => isChanged(r.file))
     log(`Changed since ${args.changedSince}: ${outcome.results.length} analysed file(s) in diff\n`)
   }
 
@@ -607,16 +617,18 @@ async function runAnalyse(argv: string[]): Promise<void> {
         projectSlug: args.project,
         endpoints: outcome.endpoints,
         scenarioResults,
+        rootDir: reportRoot(absolutePath),
         token: args.token
       })
     } catch (err) {
       console.error(err instanceof Error ? err.message : err)
-      process.exit(2)
+      process.exitCode = 2
+      return
     }
   }
 
   console.log = realLog
-  if (summary.critical > 0 && !args.noExit) process.exit(1)
+  if (summary.critical > 0 && !args.noExit) process.exitCode = 1
 }
 
 const raw = process.argv.slice(2)

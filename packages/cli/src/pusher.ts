@@ -1,3 +1,4 @@
+import path from 'path'
 import type { AnalysisResult, EndpointCoverage, ScenarioRunResult } from './types.js'
 import type { Summary } from './reporter/index.js'
 
@@ -10,6 +11,8 @@ export interface PushOptions {
   endpoints?: EndpointCoverage[]
   scenarioResults?: ScenarioRunResult[]
   token?: string
+  /** File paths are sent relative to this directory, not as paths on the machine that ran the analysis. */
+  rootDir?: string
 }
 
 export async function pushRun(
@@ -17,6 +20,7 @@ export async function pushRun(
   summary: Summary,
   opts: PushOptions
 ): Promise<void> {
+  const relative = (file: string) => (opts.rootDir ? path.relative(opts.rootDir, file).replace(/\\/g, '/') : file)
   const payload = {
     projectSlug: opts.projectSlug,
     projectName: opts.projectName,
@@ -25,7 +29,7 @@ export async function pushRun(
     score: summary.score,
     filesScanned: summary.filesScanned,
     issues: results.flatMap(r => r.issues.map(i => ({
-      file: r.file,
+      file: relative(r.file),
       line: i.line,
       rule: i.rule,
       severity: i.severity,
@@ -33,7 +37,7 @@ export async function pushRun(
       fingerprint: i.fingerprint,
       scenarioName: i.scenarioName
     }))),
-    endpoints: opts.endpoints ?? [],
+    endpoints: (opts.endpoints ?? []).map(e => (e.file ? { ...e, file: relative(e.file) } : e)),
     scenarioResults: opts.scenarioResults ?? []
   }
 
