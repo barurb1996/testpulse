@@ -113,6 +113,8 @@ function normalisePathLiteral(raw: string): string {
       })
       .join('/')
   }
+  // `baseUrl + '/orders'`: a leading reference followed by a path is the base URL, not a path segment
+  s = s.replace(/^[A-Za-z_$][\w.$]*\s*\+\s*(?=['"]\/)/, '')
   s = s.replace(/['"]\s*\+\s*[\w.$()[\]]+\s*\+\s*['"]/g, ':var')
   s = s.replace(/['"]\s*\+\s*[\w.$()[\]]+/g, ':var')
   s = s.replace(/[\w.$()[\]]+\s*\+\s*['"]/g, ':var')

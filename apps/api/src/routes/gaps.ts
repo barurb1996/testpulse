@@ -7,6 +7,7 @@ import { db } from '../db/index.js'
 import { projects, coverageTargets, runs, runEndpoints, gapSuggestions, projectDocs } from '../db/schema.js'
 import { requireAdmin, requireAuth } from '../gate.js'
 import { loadCli } from '../cli-modules.js'
+import { indexTargets } from '../path-match.js'
 import { maxEndpointsPerRequest, planGapAnalysis, type PreviousAnalysis } from '../gap-plan.js'
 import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH } from '../glob.js'
 
@@ -344,23 +345,15 @@ export async function gapsRoutes(app: FastifyInstance) {
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
       .where(eq(runs.projectId, project.id))
 
-    const scenariosByKey = new Map<string, Set<string>>()
+    const targetIndex = indexTargets(targets)
+    const scenariosByTarget = new Map<string, Set<string>>()
     for (const r of coveredRows) {
-      const key = `${r.verb.toUpperCase()} ${r.path}`
-      const bucket = scenariosByKey.get(key) ?? new Set<string>()
-      if (r.scenarioName) bucket.add(r.scenarioName)
-      scenariosByKey.set(key, bucket)
-    }
-
-    function matchedScenarios(t: { verb: string; path: string }): string[] {
-      const verb = t.verb.toUpperCase()
-      const out = new Set<string>()
-      for (const [key, names] of scenariosByKey) {
-        const [v, p] = key.split(' ', 2)
-        if (v !== verb) continue
-        if (p === t.path || p.endsWith(t.path)) for (const n of names) out.add(n)
+      if (!r.scenarioName) continue
+      for (const t of targetIndex.match(r)) {
+        const names = scenariosByTarget.get(t.id) ?? new Set<string>()
+        names.add(r.scenarioName)
+        scenariosByTarget.set(t.id, names)
       }
-      return Array.from(out).slice(0, 8)
     }
 
     const docs = await db
@@ -413,7 +406,7 @@ export async function gapsRoutes(app: FastifyInstance) {
       summary: t.summary,
       operationId: t.operationId,
       domain: t.domain,
-      existingScenarios: matchedScenarios(t),
+      existingScenarios: Array.from(scenariosByTarget.get(t.id) ?? []).sort().slice(0, 8),
       docContext: findRelevantDocContext(t)
     }))
 

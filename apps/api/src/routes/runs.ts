@@ -9,6 +9,7 @@ import { requireAdmin, requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
 import { storeRun } from '../db/store-run.js'
 import { chunked } from '../db/chunks.js'
+import { indexTargets } from '../path-match.js'
 
 const intakeSchema = z.object({
   projectSlug: z.string().min(1),
@@ -82,18 +83,7 @@ export async function computeHealthForRun(projectId: string, thisRunId: string, 
       .from(runEndpoints)
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
       .where(and(eq(runs.projectId, projectId), lt(runs.createdAt, new Date(thisRunCreatedAt.getTime() + 1))))
-    const byVerb = new Map<string, string[]>()
-    for (const r of coveredRows) {
-      const v = r.verb.toUpperCase()
-      const arr = byVerb.get(v) ?? []
-      arr.push(r.path)
-      byVerb.set(v, arr)
-    }
-    const cov = targets.filter(t => {
-      const paths = byVerb.get(t.verb.toUpperCase()) ?? []
-      return paths.some(p => p === t.path || p.endsWith(t.path))
-    }).length
-    coveragePercent = Math.round((cov / targets.length) * 100)
+    coveragePercent = Math.round((indexTargets(targets).covered(coveredRows).size / targets.length) * 100)
   }
 
   const allScenariosUpTo = await db
@@ -932,20 +922,10 @@ export async function runsRoutes(app: FastifyInstance) {
         .where(eq(coverageTargets.projectId, project.id))
     ])
 
+    const targetIndex = indexTargets(targets)
     function computeCoverage(eps: Array<{ verb: string; path: string }>): number | null {
       if (targets.length === 0) return null
-      const byVerb = new Map<string, string[]>()
-      for (const r of eps) {
-        const v = r.verb.toUpperCase()
-        const arr = byVerb.get(v) ?? []
-        arr.push(r.path)
-        byVerb.set(v, arr)
-      }
-      const cov = targets.filter(t => {
-        const paths = byVerb.get(t.verb.toUpperCase()) ?? []
-        return paths.some(p => p === t.path || p.endsWith(t.path))
-      }).length
-      return Math.round((cov / targets.length) * 100)
+      return Math.round((targetIndex.covered(eps).size / targets.length) * 100)
     }
 
     const keyOf = (s: { suite: string; classname: string | null; name: string }) =>
@@ -1119,9 +1099,7 @@ export async function runsRoutes(app: FastifyInstance) {
       .where(eq(coverageTargets.projectId, project.id))
     if (targets.length === 0) return { history: [], targetCount: 0 }
 
-    const targetKeys = targets.map(t => `${t.verb.toUpperCase()} ${t.path}`)
-    const targetMeta = new Map<string, { verb: string; path: string; domain: string | null; summary: string | null }>()
-    for (const t of targets) targetMeta.set(`${t.verb.toUpperCase()} ${t.path}`, t)
+    const targetIndex = indexTargets(targets)
 
     const endpointRows = await db
       .select({
@@ -1135,25 +1113,12 @@ export async function runsRoutes(app: FastifyInstance) {
       .where(eq(runs.projectId, project.id))
       .orderBy(runs.createdAt)
 
-    const byRun = new Map<string, { createdAt: string; endpointsHit: Set<string> }>()
+    const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
     for (const r of endpointRows) {
       const createdAt = r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt)
-      const bucket = byRun.get(r.runId) ?? { createdAt, endpointsHit: new Set<string>() }
-      bucket.endpointsHit.add(`${r.verb.toUpperCase()} ${r.path}`)
+      const bucket = byRun.get(r.runId) ?? { createdAt, calls: [] }
+      bucket.calls.push({ verb: r.verb, path: r.path })
       byRun.set(r.runId, bucket)
-    }
-
-    function targetsCoveredByRun(endpointsHit: Set<string>): Set<string> {
-      const covered = new Set<string>()
-      for (const tk of targetKeys) {
-        const [verb, path] = [tk.split(' ', 2)[0], tk.slice(tk.indexOf(' ') + 1)]
-        for (const hit of endpointsHit) {
-          if (!hit.startsWith(verb + ' ')) continue
-          const p = hit.slice(verb.length + 1)
-          if (p === path || p.endsWith(path)) { covered.add(tk); break }
-        }
-      }
-      return covered
     }
 
     const sortedRuns = Array.from(byRun.entries())
@@ -1169,19 +1134,18 @@ export async function runsRoutes(app: FastifyInstance) {
       lost: Array<{ verb: string; path: string; domain: string | null; summary: string | null }>
     }> = []
 
-    let prevCovered = new Set<string>()
+    let prevCovered = new Set<typeof targets[number]>()
     for (const r of sortedRuns) {
-      if (r.endpointsHit.size === 0) continue
-      const covered = targetsCoveredByRun(r.endpointsHit)
-      const gainedKeys = [...covered].filter(k => !prevCovered.has(k))
-      const lostKeys = [...prevCovered].filter(k => !covered.has(k))
+      const covered = targetIndex.covered(r.calls)
+      const gained = [...covered].filter(t => !prevCovered.has(t))
+      const lost = [...prevCovered].filter(t => !covered.has(t))
       history.push({
         runId: r.runId,
         createdAt: r.createdAt,
         totalCovered: covered.size,
         totalTargets: targets.length,
-        gained: gainedKeys.map(k => targetMeta.get(k)!).filter(Boolean),
-        lost: lostKeys.map(k => targetMeta.get(k)!).filter(Boolean)
+        gained,
+        lost
       })
       prevCovered = covered
     }
@@ -1213,24 +1177,17 @@ export async function runsRoutes(app: FastifyInstance) {
       .where(eq(runs.projectId, project.id))
       .orderBy(runs.createdAt)
 
-    const byRun = new Map<string, { createdAt: string; endpoints: Set<string> }>()
+    const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
     for (const r of endpointRows) {
       const createdAt = r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt)
-      const bucket = byRun.get(r.runId) ?? { createdAt, endpoints: new Set<string>() }
-      bucket.endpoints.add(`${r.verb.toUpperCase()} ${r.path}`)
+      const bucket = byRun.get(r.runId) ?? { createdAt, calls: [] }
+      bucket.calls.push({ verb: r.verb, path: r.path })
       byRun.set(r.runId, bucket)
     }
 
-    const trend = Array.from(byRun.entries()).map(([runId, { createdAt, endpoints }]) => {
-      let coveredCount = 0
-      for (const t of targets) {
-        const verb = t.verb.toUpperCase()
-        for (const key of endpoints) {
-          if (!key.startsWith(verb + ' ')) continue
-          const p = key.slice(verb.length + 1)
-          if (p === t.path || p.endsWith(t.path)) { coveredCount++; break }
-        }
-      }
+    const targetIndex = indexTargets(targets)
+    const trend = Array.from(byRun.entries()).map(([runId, { createdAt, calls }]) => {
+      const coveredCount = targetIndex.covered(calls).size
       return {
         runId,
         createdAt,
@@ -1263,20 +1220,9 @@ export async function runsRoutes(app: FastifyInstance) {
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
       .where(eq(runs.projectId, project.id))
 
-    const coveredByVerb = new Map<string, string[]>()
-    for (const r of coveredRows) {
-      const v = r.verb.toUpperCase()
-      const bucket = coveredByVerb.get(v) ?? []
-      bucket.push(r.path)
-      coveredByVerb.set(v, bucket)
-    }
-
-    function targetIsCovered(t: { verb: string; path: string }): boolean {
-      const verb = t.verb.toUpperCase()
-      const paths = coveredByVerb.get(verb) ?? []
-      if (paths.includes(t.path)) return true
-      return paths.some(p => p === t.path || p.endsWith(t.path))
-    }
+    const targetIndex = indexTargets(targets)
+    const hit = targetIndex.covered(coveredRows)
+    const targetIsCovered = (t: typeof targets[number]) => hit.has(t)
 
     const covered = targets.filter(targetIsCovered)
     const uncovered = targets.filter(t => !targetIsCovered(t))
@@ -1290,12 +1236,7 @@ export async function runsRoutes(app: FastifyInstance) {
       byDomain.set(d, bucket)
     }
 
-    const orphanHits = coveredRows.filter(r => {
-      return !targets.some(t =>
-        t.verb.toUpperCase() === r.verb.toUpperCase() &&
-        (t.path === r.path || r.path.endsWith(t.path))
-      )
-    })
+    const orphanHits = coveredRows.filter(r => targetIndex.match(r).length === 0)
 
     return {
       stats: {
