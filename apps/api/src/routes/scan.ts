@@ -10,7 +10,7 @@ import { projects, runs, issues, runEndpoints, scenarioRuns } from '../db/schema
 import { requireAdmin } from '../gate.js'
 import { loadCli } from '../cli-modules.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
-import { SAFE_BRANCH, SAFE_REL_PATH, assertSafeRepoUrl, resolveInside, sanitizeError } from '../scan-safety.js'
+import { SAFE_BRANCH, SAFE_REL_PATH, assertSafeRepoUrl, pinnedResolve, resolveInside, resolveSafeRepoUrl, sameOrigin, sanitizeError } from '../scan-safety.js'
 
 
 let scanInProgress = false
@@ -45,6 +45,9 @@ export async function scanRoutes(app: FastifyInstance) {
         }
       }
     }
+
+    // never send the stored token to a different server than the one it was entered for
+    if (body.data.repoUrl && !body.data.repoToken && !sameOrigin(project.repoUrl, body.data.repoUrl)) updates.repoToken = null
 
     if (Object.keys(updates).length > 0) {
       await db.update(projects).set(updates).where(eq(projects.id, project.id))
@@ -93,7 +96,8 @@ export async function scanRoutes(app: FastifyInstance) {
         return { error: `Invalid branch name "${branch}" — only alphanumeric, dots, slashes, dashes, underscores allowed` }
       }
 
-      const repoUrl = (await assertSafeRepoUrl(project.repoUrl!)).toString()
+      const target = await resolveSafeRepoUrl(project.repoUrl!)
+      const repoUrl = target.url.toString()
 
       // Credentials go via git config in the environment, never in argv or the URL (both leak through logs / `ps`).
       const gitConfig: Array<[string, string]> = [
@@ -101,7 +105,8 @@ export async function scanRoutes(app: FastifyInstance) {
         ['protocol.file.allow', 'never'],
         ['protocol.ext.allow', 'never'],
         ['http.followRedirects', 'false'],
-        ['advice.detachedHead', 'false']
+        ['advice.detachedHead', 'false'],
+        ...pinnedResolve(target.url, target.addresses)
       ]
       if (rawToken) gitConfig.push(['http.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${rawToken}`).toString('base64')}`])
       const gitEnv: NodeJS.ProcessEnv = {
@@ -191,6 +196,7 @@ export async function scanRoutes(app: FastifyInstance) {
       if (project.junitPath) {
         try {
           const junit = await loadJunitResults(repoRoot, project.junitPath)
+          for (const file of junit.files) await resolveInside(repoRoot, file)
           if (junit.results.length > 0) {
             await db.insert(scenarioRuns).values(junit.results.map((s: { suite: string; name: string; classname: string | null; status: string; durationMs: number | null; failureMessage: string | null; failureDetail: string | null }) => ({
               runId: run.id,

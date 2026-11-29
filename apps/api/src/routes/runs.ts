@@ -4,7 +4,7 @@ import { and, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { projects, runs, issues, ignores, runEndpoints, coverageTargets, scenarioRuns, gapSuggestions, projectDocs } from '../db/schema.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
-import { isAllowedWebhookUrl, postWebhook } from '../webhook.js'
+import { isAllowedWebhookUrl, postWebhook, slackText } from '../webhook.js'
 import { requireAdmin, requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
 
@@ -197,15 +197,15 @@ async function fireSlackWebhookIfNeeded(
   if (!hasRegressions && !hasCriticals) return
 
   const headline = hasRegressions
-    ? `:warning: *${project.name}* — ${newFailures.length} new test regression${newFailures.length > 1 ? 's' : ''}`
-    : `:warning: *${project.name}* — ${run.criticalIssues} critical issue${run.criticalIssues > 1 ? 's' : ''}`
+    ? `:warning: *${slackText(project.name)}* — ${newFailures.length} new test regression${newFailures.length > 1 ? 's' : ''}`
+    : `:warning: *${slackText(project.name)}* — ${run.criticalIssues} critical issue${run.criticalIssues > 1 ? 's' : ''}`
   const meta = [
     `Score: *${run.score}/100*`,
-    run.branch ? `branch: \`${run.branch}\`` : null,
-    run.commitSha ? `commit: \`${run.commitSha.slice(0, 7)}\`` : null
+    run.branch ? `branch: \`${slackText(run.branch)}\`` : null,
+    run.commitSha ? `commit: \`${slackText(run.commitSha.slice(0, 7))}\`` : null
   ].filter(Boolean).join(' · ')
 
-  const regressionList = newFailures.slice(0, 5).map(f => `• \`${f.classname ?? f.suite}\` — ${f.name}`).join('\n')
+  const regressionList = newFailures.slice(0, 5).map(f => `• \`${slackText(f.classname ?? f.suite)}\` — ${slackText(f.name)}`).join('\n')
   const more = newFailures.length > 5 ? `\n…and ${newFailures.length - 5} more.` : ''
 
   const body = {
@@ -856,7 +856,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const digest = await buildDigest(project, digestDays((req.body as { days?: number } | undefined)?.days))
 
     const lines: string[] = []
-    lines.push(`:chart_with_upwards_trend: *${digest.project.name}* — weekly digest (last ${digest.windowDays}d)`)
+    lines.push(`:chart_with_upwards_trend: *${slackText(digest.project.name)}* — weekly digest (last ${digest.windowDays}d)`)
     if (!digest.scoreRange) {
       lines.push(`_No runs in the window._`)
     } else {
@@ -865,14 +865,14 @@ export async function runsRoutes(app: FastifyInstance) {
     if (digest.flakyTop.length > 0) {
       lines.push('')
       lines.push(`*Top flaky:*`)
-      for (const f of digest.flakyTop) lines.push(`• ${f.name} — ${f.passRate}% pass`)
+      for (const f of digest.flakyTop) lines.push(`• ${slackText(f.name)} — ${f.passRate}% pass`)
     }
     if (digest.slowestTop.length > 0) {
       lines.push('')
       lines.push(`*Slowest:*`)
       for (const s of digest.slowestTop) {
         const dur = s.avgMs < 1000 ? `${s.avgMs}ms` : `${(s.avgMs / 1000).toFixed(1)}s`
-        lines.push(`• ${s.name} — ${dur} avg`)
+        lines.push(`• ${slackText(s.name)} — ${dur} avg`)
       }
     }
 

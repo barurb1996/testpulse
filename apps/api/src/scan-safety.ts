@@ -1,31 +1,66 @@
 import { lookup } from 'dns/promises'
 import { realpath } from 'fs/promises'
-import { isIP } from 'net'
+import { BlockList, isIP } from 'net'
 import path from 'path'
 
 // ── input hardening ─────────────────────────────────────────────────────────
 
-export const PRIVATE_V4 = /^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/
+// Everything that is not ordinary public unicast: private, loopback, link-local, CGNAT, documentation, benchmarking,
+// multicast and reserved ranges, plus the IPv6 forms that smuggle an IPv4 address.
+const BLOCKED_V4 = new BlockList()
+for (const [net, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24],
+  ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4]
+] as const) BLOCKED_V4.addSubnet(net, prefix, 'ipv4')
+
+const BLOCKED_V6 = new BlockList()
+for (const [net, prefix] of [
+  ['::', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 32], ['2001:db8::', 32], ['2002::', 16],
+  ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8]
+] as const) BLOCKED_V6.addSubnet(net, prefix, 'ipv6')
+
 export function isPrivateAddress(addr: string): boolean {
-  const a = addr.toLowerCase()
-  if (isIP(a) === 4) return PRIVATE_V4.test(a)
-  return a === '::1' || a === '::' || a.startsWith('fc') || a.startsWith('fd') || a.startsWith('fe80') || a.startsWith('::ffff:')
+  const family = isIP(addr)
+  if (family === 4) return BLOCKED_V4.check(addr, 'ipv4')
+  if (family !== 6 || addr.includes('%')) return true // not an address we understand: refuse it
+  const canonical = new URL(`http://[${addr}]`).hostname.slice(1, -1)
+  return canonical.startsWith('::ffff:') || BLOCKED_V6.check(canonical, 'ipv6')
 }
 
 /** https only, no embedded credentials, and the host must resolve to public addresses (blocks SSRF to internal services). */
-export async function assertSafeRepoUrl(raw: string): Promise<URL> {
+export async function resolveSafeRepoUrl(raw: string): Promise<{ url: URL; addresses: string[] }> {
   const u = new URL(raw)
   if (u.protocol !== 'https:') throw new Error('repoUrl must use https')
   if (u.username || u.password) throw new Error('repoUrl must not contain credentials; use the access-token field')
   const host = u.hostname.replace(/^\[|\]$/g, '')
   if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('repoUrl host is not allowed')
-  const addrs = isIP(host) ? [{ address: host }] : await lookup(host, { all: true })
-  if (addrs.length === 0 || addrs.some(a => isPrivateAddress(a.address))) throw new Error('repoUrl host resolves to a non-public address')
-  return u
+  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map(a => a.address)
+  if (addresses.length === 0 || addresses.some(isPrivateAddress)) throw new Error('repoUrl host resolves to a non-public address')
+  return { url: u, addresses }
+}
+
+export async function assertSafeRepoUrl(raw: string): Promise<URL> {
+  return (await resolveSafeRepoUrl(raw)).url
+}
+
+/**
+ * Git config pinning the clone to the addresses that were just checked, so a DNS answer that changes between the
+ * check and the clone cannot point git at an internal host (git 2.37+; older versions ignore it).
+ */
+export function pinnedResolve(url: URL, addresses: string[]): Array<[string, string]> {
+  if (isIP(url.hostname.replace(/^\[|\]$/g, ''))) return []
+  const list = addresses.map(a => (isIP(a) === 6 ? `[${a}]` : a)).join(',')
+  return [['http.curloptResolve', `${url.hostname}:${url.port || 443}:${list}`]]
+}
+
+/** A stored access token belongs to the server it was entered for. */
+export function sameOrigin(a: string | null, b: string): boolean {
+  try { return a !== null && new URL(a).origin === new URL(b).origin } catch { return false }
 }
 
 export const SAFE_BRANCH = /^(?!-)[a-zA-Z0-9_./-]{1,100}$/
-export const SAFE_REL_PATH = /^(?!\/)(?!.*(^|\/)\.\.(\/|$))[^\0]{1,200}$/
+// no line breaks: `.` does not cross them, so they would hide a `..` segment from the lookahead
+export const SAFE_REL_PATH = /^(?!\/)(?!.*(^|\/)\.\.(\/|$))[^\0\r\n\u2028\u2029]{1,200}$/
 
 export function sanitizeError(err: unknown, secrets: Array<string | null | undefined>): string {
   let msg = err instanceof Error ? err.message : String(err)
