@@ -227,6 +227,87 @@ async function fireSlackWebhookIfNeeded(
   }
 }
 
+async function buildDigest(project: { id: string; slug: string; name: string }, days: number) {
+  const windowStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
+
+  const windowRuns = await db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
+    .orderBy(runs.createdAt)
+
+  const scores = windowRuns.map(r => r.score)
+  const scoreRange = scores.length > 0
+    ? { min: Math.min(...scores), max: Math.max(...scores), latest: scores[scores.length - 1] }
+    : null
+
+  const scenariosInWindow = windowRuns.length > 0
+    ? await db
+      .select({
+        suite: scenarioRuns.suite,
+        classname: scenarioRuns.classname,
+        name: scenarioRuns.name,
+        status: scenarioRuns.status,
+        durationMs: scenarioRuns.durationMs
+      })
+      .from(scenarioRuns)
+      .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
+      .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
+    : []
+
+  type ScenarioAgg = { suite: string; classname: string | null; name: string; passes: number; fails: number; appearances: number; samples: number[] }
+  const aggByKey = new Map<string, ScenarioAgg>()
+  for (const s of scenariosInWindow) {
+    const key = `${s.suite}::${s.classname ?? ''}::${s.name}`
+    const b = aggByKey.get(key) ?? { suite: s.suite, classname: s.classname, name: s.name, passes: 0, fails: 0, appearances: 0, samples: [] }
+    b.appearances += 1
+    if (s.status === 'pass') b.passes += 1
+    else if (s.status === 'fail' || s.status === 'error') b.fails += 1
+    if (s.durationMs !== null && s.durationMs !== undefined) b.samples.push(s.durationMs)
+    aggByKey.set(key, b)
+  }
+
+  const flakyTop = Array.from(aggByKey.values())
+    .filter(b => b.appearances >= 3 && b.passes > 0 && b.fails > 0)
+    .map(b => ({ suite: b.suite, classname: b.classname, name: b.name, passRate: Math.round((b.passes / (b.passes + b.fails)) * 100), appearances: b.appearances }))
+    .sort((a, b) => a.passRate - b.passRate)
+    .slice(0, 5)
+
+  const slowestTop = Array.from(aggByKey.values())
+    .filter(b => b.samples.length > 0)
+    .map(b => {
+      const avg = Math.round(b.samples.reduce((x, y) => x + y, 0) / b.samples.length)
+      return { suite: b.suite, classname: b.classname, name: b.name, avgMs: avg, appearances: b.appearances }
+    })
+    .sort((a, b) => b.avgMs - a.avgMs)
+    .slice(0, 5)
+
+  const gapSuggestionsInWindow = await db
+    .select({ count: sql<number>`count(*)::int`.as('count') })
+    .from(gapSuggestions)
+    .where(and(eq(gapSuggestions.projectId, project.id), gte(gapSuggestions.createdAt, windowStart)))
+  const newSuggestionCount = gapSuggestionsInWindow[0]?.count ?? 0
+
+  const totalCriticals = windowRuns.reduce((a, r) => a + r.criticalIssues, 0)
+
+  return {
+    project: { slug: project.slug, name: project.name },
+    windowDays: days,
+    windowStart: windowStart.toISOString(),
+    runsInWindow: windowRuns.length,
+    scoreRange,
+    totalCriticals,
+    flakyTop,
+    slowestTop,
+    newSuggestionCount
+  }
+}
+
+function digestDays(raw: unknown): number {
+  const n = Number(raw ?? 7)
+  return Number.isFinite(n) ? Math.max(1, Math.min(90, Math.round(n))) : 7
+}
+
 export async function runsRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAuth)
 
@@ -752,80 +833,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const days = Math.max(1, Math.min(90, Number((req.query as { days?: string })?.days ?? 7)))
-    const windowStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
-
-    const windowRuns = await db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
-      .orderBy(runs.createdAt)
-
-    const scores = windowRuns.map(r => r.score)
-    const scoreRange = scores.length > 0
-      ? { min: Math.min(...scores), max: Math.max(...scores), latest: scores[scores.length - 1] }
-      : null
-
-    const scenariosInWindow = windowRuns.length > 0
-      ? await db
-        .select({
-          suite: scenarioRuns.suite,
-          classname: scenarioRuns.classname,
-          name: scenarioRuns.name,
-          status: scenarioRuns.status,
-          durationMs: scenarioRuns.durationMs
-        })
-        .from(scenarioRuns)
-        .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-        .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
-      : []
-
-    type ScenarioAgg = { suite: string; classname: string | null; name: string; passes: number; fails: number; appearances: number; samples: number[] }
-    const aggByKey = new Map<string, ScenarioAgg>()
-    for (const s of scenariosInWindow) {
-      const key = `${s.suite}::${s.classname ?? ''}::${s.name}`
-      const b = aggByKey.get(key) ?? { suite: s.suite, classname: s.classname, name: s.name, passes: 0, fails: 0, appearances: 0, samples: [] }
-      b.appearances += 1
-      if (s.status === 'pass') b.passes += 1
-      else if (s.status === 'fail' || s.status === 'error') b.fails += 1
-      if (s.durationMs !== null && s.durationMs !== undefined) b.samples.push(s.durationMs)
-      aggByKey.set(key, b)
-    }
-
-    const flakyTop = Array.from(aggByKey.values())
-      .filter(b => b.appearances >= 3 && b.passes > 0 && b.fails > 0)
-      .map(b => ({ suite: b.suite, classname: b.classname, name: b.name, passRate: Math.round((b.passes / (b.passes + b.fails)) * 100), appearances: b.appearances }))
-      .sort((a, b) => a.passRate - b.passRate)
-      .slice(0, 5)
-
-    const slowestTop = Array.from(aggByKey.values())
-      .filter(b => b.samples.length > 0)
-      .map(b => {
-        const avg = Math.round(b.samples.reduce((x, y) => x + y, 0) / b.samples.length)
-        return { suite: b.suite, classname: b.classname, name: b.name, avgMs: avg, appearances: b.appearances }
-      })
-      .sort((a, b) => b.avgMs - a.avgMs)
-      .slice(0, 5)
-
-    const gapSuggestionsInWindow = await db
-      .select({ count: sql<number>`count(*)::int`.as('count') })
-      .from(gapSuggestions)
-      .where(and(eq(gapSuggestions.projectId, project.id), gte(gapSuggestions.createdAt, windowStart)))
-    const newSuggestionCount = gapSuggestionsInWindow[0]?.count ?? 0
-
-    const totalCriticals = windowRuns.reduce((a, r) => a + r.criticalIssues, 0)
-
-    return {
-      project: { slug: project.slug, name: project.name },
-      windowDays: days,
-      windowStart: windowStart.toISOString(),
-      runsInWindow: windowRuns.length,
-      scoreRange,
-      totalCriticals,
-      flakyTop,
-      slowestTop,
-      newSuggestionCount
-    }
+    return buildDigest(project, digestDays((req.query as { days?: string })?.days))
   })
 
   app.post('/api/projects/:slug/digest/send', async (req, reply) => {
@@ -836,18 +844,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const digestWebhookUrl = decryptIfNeeded(project.slackWebhookUrl)
     if (!digestWebhookUrl) { reply.code(400); return { error: 'project has no Slack webhook configured' } }
 
-    const days = Math.max(1, Math.min(90, Number((req.body as { days?: number })?.days ?? 7)))
-    const res = await app.inject({ method: 'GET', url: `/api/projects/${encodeURIComponent(slug)}/digest?days=${days}`, headers: { authorization: req.headers.authorization ?? '' } })
-    const digest = res.json() as {
-      project: { name: string }
-      windowDays: number
-      runsInWindow: number
-      scoreRange: { min: number; max: number; latest: number } | null
-      totalCriticals: number
-      flakyTop: Array<{ name: string; classname: string | null; passRate: number }>
-      slowestTop: Array<{ name: string; classname: string | null; avgMs: number }>
-      newSuggestionCount: number
-    }
+    const digest = await buildDigest(project, digestDays((req.body as { days?: number } | undefined)?.days))
 
     const lines: string[] = []
     lines.push(`:chart_with_upwards_trend: *${digest.project.name}* — weekly digest (last ${digest.windowDays}d)`)

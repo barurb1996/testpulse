@@ -9,16 +9,17 @@ import { scanRoutes } from './routes/scan.js'
 import { mfaRoutes } from './routes/mfa.js'
 import { sessionRoutes } from './routes/session.js'
 import { registerAuthGate } from './gate.js'
+import { trustProxyOption } from './proxy.js'
 
 /** Builds the Fastify app without migrating the database or listening, so tests can drive it with `inject`. */
 export async function buildApp(opts: { logger?: boolean } = {}): Promise<FastifyInstance> {
   // Default body limit is small; ingest endpoints that need more raise it per route.
-  // trustProxy is opt-in: behind a reverse proxy (Railway, nginx) set TRUST_PROXY=true so rate limits and
-  // login lockouts key on the real client address instead of the proxy's.
+  // trustProxy is opt-in: behind a reverse proxy (Railway, nginx) set TRUST_PROXY so rate limits and
+  // login lockouts key on the real client address instead of the proxy's. See proxy.ts.
   const app = Fastify({
     logger: opts.logger === false ? false : { level: 'info', redact: ['req.headers.authorization', 'req.headers.cookie'] },
     bodyLimit: 1024 * 1024,
-    trustProxy: process.env.TRUST_PROXY === 'true'
+    trustProxy: trustProxyOption(process.env.TRUST_PROXY)
   })
 
   // Same-origin only unless CORS_ORIGIN lists the dashboard origin(s). Credentials are bearer headers, not cookies.
@@ -40,8 +41,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   })
   await app.register(rateLimit, {
     max: 200,
-    timeWindow: '1 minute',
-    allowList: ['127.0.0.1', '::1']
+    timeWindow: '1 minute'
   })
 
   app.get('/health', async () => ({ status: 'ok' }))
