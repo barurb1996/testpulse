@@ -311,6 +311,7 @@ export async function runsRoutes(app: FastifyInstance) {
         slug: projects.slug,
         name: projects.name,
         runCount: sql<number>`count(${runs.id})::int`.as('run_count'),
+        hasSlackWebhook: sql<boolean>`${projects.slackWebhookUrl} is not null`.as('has_slack_webhook'),
         lastRunAt: sql<string | null>`max(${runs.createdAt})`.as('last_run_at'),
         latestScore: sql<number | null>`(array_agg(${runs.score} order by ${runs.createdAt} desc))[1]`.as('latest_score'),
         latestCritical: sql<number | null>`(array_agg(${runs.criticalIssues} order by ${runs.createdAt} desc))[1]`.as('latest_critical')

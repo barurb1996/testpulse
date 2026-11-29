@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ensureOk } from '../api.js'
 
 interface RepoConfig {
   repoUrl: string | null
@@ -24,39 +25,47 @@ export function RepoScanPanel({ project }: { project: string }) {
 
   const headers: Record<string, string> = { 'content-type': 'application/json' }
 
-  useEffect(() => {
-    if (!project) return
-    fetch(`/api/projects/${project}/repo`, { headers })
-      .then(r => r.json())
-      .then((d: RepoConfig) => {
-        setConfig(d)
-        setForm(prev => ({
-          ...prev,
-          repoUrl: d.repoUrl ?? '',
-          repoBranch: d.repoBranch ?? 'main',
-          testPath: d.testPath ?? '.',
-          appCodePath: d.appCodePath ?? '',
-          junitPath: d.junitPath ?? ''
-        }))
+  // `fillForm` is off after saving: the form already holds what was sent
+  async function loadConfig(fillForm: boolean) {
+    const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { headers })
+    await ensureOk(res)
+    const d = await res.json() as RepoConfig
+    setConfig(d)
+    if (fillForm) {
+      setForm({
+        repoUrl: d.repoUrl ?? '',
+        repoToken: '',
+        repoBranch: d.repoBranch ?? 'main',
+        testPath: d.testPath ?? '.',
+        appCodePath: d.appCodePath ?? '',
+        junitPath: d.junitPath ?? ''
       })
-      .catch(() => {})
+    }
+  }
+
+  useEffect(() => {
+    loadConfig(true).catch(e => setError(`Could not load the repo config: ${String(e)}`))
+    // the panel is remounted for each project (keyed in App)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project])
 
   async function saveConfig() {
     setSaving(true); setError(null); setMessage(null)
     try {
+      // an empty string clears the stored value; leaving a field out would keep it
       const body: Record<string, string | undefined> = {
-        repoUrl: form.repoUrl || undefined,
+        repoUrl: form.repoUrl.trim(),
         repoBranch: form.repoBranch || undefined,
-        testPath: form.testPath || undefined,
-        appCodePath: form.appCodePath || undefined,
-        junitPath: form.junitPath || undefined
+        testPath: form.testPath,
+        appCodePath: form.appCodePath,
+        junitPath: form.junitPath
       }
       if (form.repoToken) body.repoToken = form.repoToken
-      const res = await fetch(`/api/projects/${project}/repo`, { method: 'PATCH', headers, body: JSON.stringify(body) })
-      if (!res.ok) throw new Error(`${res.status}`)
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { method: 'PATCH', headers, body: JSON.stringify(body) })
+      await ensureOk(res)
       setMessage('Repo config saved.')
       setForm(prev => ({ ...prev, repoToken: '' }))
+      await loadConfig(false)
     } catch (e) { setError(String(e)) }
     finally { setSaving(false) }
   }
@@ -113,8 +122,8 @@ export function RepoScanPanel({ project }: { project: string }) {
       </div>
 
       <div style={{ display: 'flex', gap: 8, marginTop: 12, alignItems: 'center' }}>
-        <button className="ghost" onClick={saveConfig} disabled={saving}>{saving ? 'Saving…' : 'Save config'}</button>
-        <button className="primary" onClick={runScan} disabled={scanning || !form.repoUrl}>{scanning ? 'Scanning…' : 'Scan now'}</button>
+        <button className="ghost" onClick={saveConfig} disabled={saving || !config}>{saving ? 'Saving…' : 'Save config'}</button>
+        <button className="primary" onClick={runScan} disabled={scanning || !config?.repoUrl} title="Scans the saved configuration">{scanning ? 'Scanning…' : 'Scan now'}</button>
         {config?.lastScanAt && <span className="muted small">Last scan: {new Date(config.lastScanAt).toLocaleString()}</span>}
       </div>
 

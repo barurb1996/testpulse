@@ -28,7 +28,7 @@ export async function scanRoutes(app: FastifyInstance) {
     if (!project) { reply.code(404); return { error: 'not found' } }
 
     const body = z.object({
-      repoUrl: z.string().url().max(500).optional(),
+      repoUrl: z.string().url().max(500).optional().or(z.literal('')),
       repoToken: z.string().max(500).optional(),
       repoBranch: z.string().regex(SAFE_BRANCH).optional(),
       testPath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal('')),
