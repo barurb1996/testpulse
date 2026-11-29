@@ -13,6 +13,7 @@ import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
 import { fingerprintFor } from './utils/fingerprint.js'
 import { redactSecrets } from './utils/redact.js'
+import { oneLine } from './utils/text.js'
 import {
   loadConfig,
   isFileIgnored,
@@ -98,8 +99,8 @@ function enrichAndFilter(
     const enriched: Issue = {
       ...issue,
       // several rules quote the offending line, so every message is redacted here, whichever rule wrote it
-      message: redactSecrets(issue.message),
-      ...(issue.suggestion ? { suggestion: redactSecrets(issue.suggestion) } : {}),
+      message: oneLine(redactSecrets(issue.message)),
+      ...(issue.suggestion ? { suggestion: oneLine(redactSecrets(issue.suggestion)) } : {}),
       fingerprint: fp,
       severity: applySeverityOverride(issue.rule, issue.severity, resolved.config)
     }

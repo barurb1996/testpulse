@@ -1,5 +1,6 @@
 import type { AnalysisResult } from '../types.js'
 import { computeScore, MIN_TESTS, type ScoreResult } from '../scoring.js'
+import { oneLine } from '../utils/text.js'
 
 export interface Summary {
   filesScanned: number
@@ -33,7 +34,7 @@ export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): S
 
   for (const result of results) {
     if (result.issues.length === 0) continue
-    console.log(`  ${result.file}`)
+    console.log(`  ${oneLine(result.file)}`)
     for (const issue of result.issues) {
       const icon = issue.severity === 'critical' ? '✗' : issue.severity === 'warning' ? '⚠' : 'ℹ'
       const fp = opts.showFingerprints && issue.fingerprint ? ` · ${issue.fingerprint}` : ''

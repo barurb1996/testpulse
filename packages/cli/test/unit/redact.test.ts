@@ -90,3 +90,15 @@ test('code and documents are redacted before they are uploaded', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('a test name with line breaks cannot start a new output line', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-inject-'))
+  try {
+    await writeFile(path.join(dir, 'a.spec.ts'), "import { test } from '@playwright/test'\ntest('a\\n::error::injected', async () => {})\n")
+    const out = await analyzeDirectory(dir)
+    const messages = out.results.flatMap(r => r.issues.map(i => i.message))
+    assert.ok(messages.some(m => m.includes('injected')) && messages.every(m => !/[\r\n]/.test(m)), messages.join())
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

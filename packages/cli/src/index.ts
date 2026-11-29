@@ -16,6 +16,7 @@ import { parseOpenApiFile } from './openapi.js'
 import { loadJunitResults } from './junit.js'
 import { findDocFiles, parseDocFile } from './docs.js'
 import { scanCodebase, summarizeForPrompt } from './codebase.js'
+import { oneLine } from './utils/text.js'
 
 const USAGE = `Usage: testpulse <path> [options]          analyse a directory
        testpulse ingest-openapi <file> [options]  upload an OpenAPI spec as coverage targets
@@ -152,7 +153,7 @@ async function runSecurityCoverage(args: string[]): Promise<void> {
       console.log('Gaps (highest risk first):')
       for (const g of report.gaps) {
         const icon = g.severity === 'critical' ? '✗' : g.severity === 'warning' ? '⚠' : 'ℹ'
-        console.log(`  ${icon} [${g.check}] ${g.detail}`)
+        console.log(`  ${icon} [${g.check}] ${oneLine(g.detail)}`)
       }
       console.log()
     }
@@ -222,7 +223,7 @@ async function runJudge(args: string[]): Promise<void> {
       if (j) judged.push(j)
     } catch (err) {
       judgeFailures++
-      console.error(`  ✗ ${path.relative(dir, c.file)}: ${err instanceof Error ? err.message : err}`)
+      console.error(`  ✗ ${oneLine(path.relative(dir, c.file))}: ${oneLine(err instanceof Error ? err.message : String(err))}`)
     }
   }
 
@@ -234,13 +235,14 @@ async function runJudge(args: string[]): Promise<void> {
     process.stdout.write(JSON.stringify({ averageScore: avg, evaluations: all }, null, 2) + '\n')
   } else {
     for (const j of judged) {
-      console.log(`  ${path.relative(dir, j.file)}${j.cached ? '  (cached)' : ''}`)
+      console.log(`  ${oneLine(path.relative(dir, j.file))}${j.cached ? '  (cached)' : ''}`)
       for (const e of j.evaluations) {
         const icon = e.score <= 2 ? '✗' : e.score === 3 ? '⚠' : '✓'
-        console.log(`    ${icon} ${e.score}/5 line ${e.line}: ${e.test_name}`)
-        console.log(`        ${e.reasoning}`)
-        for (const m of e.missing_cases) console.log(`        · missing: ${m}`)
-        if (e.score <= 2 && e.suggested_test) console.log(`        → ${e.suggested_test.split('\n').join('\n          ')}`)
+        console.log(`    ${icon} ${e.score}/5 line ${e.line}: ${oneLine(e.test_name)}`)
+        console.log(`        ${oneLine(e.reasoning)}`)
+        for (const m of e.missing_cases) console.log(`        · missing: ${oneLine(m)}`)
+        // every line of the snippet is prefixed, so none of it can be read as a CI command
+        if (e.score <= 2 && e.suggested_test) console.log(e.suggested_test.split(/\r?\n|\r/).map(l => `        → ${oneLine(l)}`).join('\n'))
       }
       console.log()
     }
@@ -302,8 +304,8 @@ async function runAiCoverage(args: string[]): Promise<void> {
     return
   }
   console.log(`Detected: LLM-backed app${report.agentic ? ' with tool use / agents' : ''}\n`)
-  for (const c of report.covered) console.log(`  ✓ ${c}`)
-  for (const g of report.gaps) console.log(`  ${g.severity === 'critical' ? '✗' : '⚠'} [${g.check}] (OWASP ${g.owasp}) ${g.detail}`)
+  for (const c of report.covered) console.log(`  ✓ ${oneLine(c)}`)
+  for (const g of report.gaps) console.log(`  ${g.severity === 'critical' ? '✗' : '⚠'} [${g.check}] (OWASP ${g.owasp}) ${oneLine(g.detail)}`)
   console.log()
   if (failOn && report.gaps.some(g => g.severity === 'critical')) process.exit(1)
 }
@@ -348,7 +350,7 @@ async function runAuditMcp(args: string[]): Promise<void> {
   console.log(`\nTestpulse — MCP audit: ${tools.length} tool(s)\n`)
   const order = { critical: 0, warning: 1, info: 2 } as const
   for (const f of [...findings].sort((a, b) => order[a.severity] - order[b.severity])) {
-    console.log(`  ${f.severity === 'critical' ? '✗' : f.severity === 'warning' ? '⚠' : 'ℹ'} [${f.check}] ${f.tool}: ${f.detail}`)
+    console.log(`  ${f.severity === 'critical' ? '✗' : f.severity === 'warning' ? '⚠' : 'ℹ'} [${f.check}] ${oneLine(f.tool)}: ${oneLine(f.detail)}`)
   }
   if (findings.length === 0) console.log('  No findings.')
   console.log()
