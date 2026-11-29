@@ -73,3 +73,20 @@ test('no finding message repeats a credential from the analysed file', async () 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('code and documents are redacted before they are uploaded', async () => {
+  const { scanCodebase, summarizeForPrompt } = await import('../../src/codebase.js')
+  const { parseDocFile } = await import('../../src/docs.js')
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-upload-'))
+  try {
+    await writeFile(path.join(dir, 'app.config.ts'), `export const config = { dbPassword: '${SECRET}', url: 'postgres://u:${SECRET}@db/x' }\n`)
+    await writeFile(path.join(dir, 'notes.md'), `# Setup\nAPI_KEY=${SECRET}\n`)
+    const files = await scanCodebase(dir)
+    assert.equal(files.length, 1)
+    assert.ok(!JSON.stringify(files.map(f => f.content)).includes(SECRET) && !summarizeForPrompt(files).includes(SECRET))
+    const doc = await parseDocFile(path.join(dir, 'notes.md'))
+    assert.ok(!JSON.stringify(doc).includes(SECRET), JSON.stringify(doc))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

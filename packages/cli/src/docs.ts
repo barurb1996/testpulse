@@ -1,6 +1,7 @@
 import { readFile, readdir, stat } from 'fs/promises'
 import path from 'path'
 import mammoth from 'mammoth'
+import { redactSecrets } from './utils/redact.js'
 
 export interface DocChunk {
   index: number
@@ -87,6 +88,7 @@ export async function parseDocFile(filePath: string): Promise<ParsedDoc> {
   if (ext === '.docx') fullText = await parseDocx(filePath)
   else if (ext === '.md' || ext === '.markdown') fullText = await parseMd(filePath)
   else fullText = await parseTxt(filePath)
+  fullText = redactSecrets(fullText) // uploaded and sent to an LLM as context
 
   const chunks = chunkByHeadings(fullText)
 

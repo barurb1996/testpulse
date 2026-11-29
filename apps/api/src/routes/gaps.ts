@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { db } from '../db/index.js'
 import { projects, coverageTargets, runs, runEndpoints, gapSuggestions, projectDocs } from '../db/schema.js'
 import { requireAdmin, requireAuth } from '../gate.js'
+import { loadCli } from '../cli-modules.js'
 import { maxEndpointsPerRequest, planGapAnalysis, type PreviousAnalysis } from '../gap-plan.js'
 import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH } from '../glob.js'
 
@@ -118,14 +119,14 @@ ${docBlock}
 List the missing tests via the suggest_missing_tests tool.`
 }
 
-async function analyseEndpoint(client: Anthropic, ctx: EndpointCtx): Promise<Suggestion[]> {
+async function analyseEndpoint(client: Anthropic, message: string): Promise<Suggestion[]> {
   const res = await client.messages.create({
     model: MODEL,
     max_tokens: 2048,
     system: SYSTEM_PROMPT,
     tools: [SUGGEST_TOOL],
     tool_choice: { type: 'tool', name: 'suggest_missing_tests' },
-    messages: [{ role: 'user', content: buildUserMessage(ctx) }]
+    messages: [{ role: 'user', content: message }]
   })
 
   for (const block of res.content) {
@@ -196,6 +197,10 @@ export async function gapsRoutes(app: FastifyInstance) {
       return created
     })
 
+    // redacted here as well as in the CLI: older clients and hand-written requests send raw source
+    const { redactSecrets } = await loadCli()
+    const source = redactSecrets(String(body.codebaseSummary)).slice(0, 120_000)
+
     const client = new Anthropic({ apiKey })
     const res = await client.messages.create({
       model: MODEL,
@@ -203,7 +208,7 @@ export async function gapsRoutes(app: FastifyInstance) {
       system: `You are analysing application source code to extract API endpoints and business rules. Extract ALL HTTP endpoints (verb, path, handler name, description, domain). Also extract business rules and validation constraints visible in the code. Return via the extract_codebase_knowledge tool.`,
       tools: [CODEBASE_TOOL],
       tool_choice: { type: 'tool', name: 'extract_codebase_knowledge' },
-      messages: [{ role: 'user', content: `Here is the application source code (${body.fileCount ?? '?'} files):\n\n${body.codebaseSummary.slice(0, 120_000)}\n\nExtract all endpoints and business rules.` }]
+      messages: [{ role: 'user', content: `Here is the application source code (${body.fileCount ?? '?'} files):\n\n${source}\n\nExtract all endpoints and business rules.` }]
     })
 
     let endpoints: Array<{ verb: string; path: string; operationId?: string; summary?: string; domain?: string }> = []
@@ -433,6 +438,10 @@ export async function gapsRoutes(app: FastifyInstance) {
       limit: maxEndpointsPerRequest(process.env.GAP_ANALYZE_MAX_ENDPOINTS)
     })
 
+    // stored documents may predate client-side redaction, so the prompt is redacted before it is shown or sent
+    const { redactSecrets } = await loadCli()
+    const promptFor = (c: EndpointCtx) => redactSecrets(buildUserMessage(c))
+
     if (dryRun) {
       return {
         dryRun: true,
@@ -442,7 +451,7 @@ export async function gapsRoutes(app: FastifyInstance) {
         skippedByLimit: plan.skippedByLimit,
         model: MODEL,
         system: SYSTEM_PROMPT,
-        payloads: plan.selected.map(c => ({ verb: c.verb, path: c.path, message: buildUserMessage(c) }))
+        payloads: plan.selected.map(c => ({ verb: c.verb, path: c.path, message: promptFor(c) }))
       }
     }
 
@@ -457,7 +466,7 @@ export async function gapsRoutes(app: FastifyInstance) {
     try {
       for (const ctx of plan.selected) {
         try {
-          const suggestions = await analyseEndpoint(client, ctx)
+          const suggestions = await analyseEndpoint(client, promptFor(ctx))
           if (suggestions.length === 0) continue
 
           // old suggestions are replaced only once new ones exist, so a failed call loses nothing
