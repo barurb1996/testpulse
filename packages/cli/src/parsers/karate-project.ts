@@ -415,7 +415,8 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
       const visited = new Set<string>([rec.file])
       const eps = endpointsForRecord(rec, visited, 0)
       for (const ep of eps) {
-        const key = `${ep.verb} ${ep.endpoint} :: ${rec.file}#${rec.line}`
+        // one entry per distinct outcome: a scenario may call an endpoint expecting 200 and again expecting 401
+        const key = `${ep.verb} ${ep.endpoint} ${ep.status} ${[...(ep.kinds ?? [])].sort().join(',')} :: ${rec.file}#${rec.line}`
         if (seen.has(key)) continue
         seen.set(key, {
           verb: ep.verb,
