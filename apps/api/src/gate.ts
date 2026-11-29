@@ -16,14 +16,23 @@ declare module 'fastify' {
 /** Routes reachable without credentials. Login itself is protected by the failure limiter. */
 const PUBLIC = new Set(['/api/admin/session', '/api/admin/login', '/api/admin/mfa/status'])
 
-/** Routes a project token must never reach, even for its own project. */
-function adminOnly(method: string, path: string): boolean {
-  if (path.startsWith('/api/admin/')) return true
-  if (path === '/api/projects') return true // lists every project
-  if (/^\/api\/projects\/[^/]+$/.test(path) && method !== 'GET') return true // rename / Slack webhook
-  if (/^\/api\/projects\/[^/]+\/(repo|scan)$/.test(path)) return true // repo credentials, server-side clone
-  if (/^\/api\/projects\/[^/]+\/digest\/send$/.test(path)) return true // outbound Slack message
+/** Routes a project token must never reach, even for its own project. `route` is the matched pattern. */
+function adminOnly(method: string, route: string): boolean {
+  if (route.startsWith('/api/admin/')) return true
+  if (route === '/api/projects') return true // lists every project
+  if (route === '/api/projects/:slug' && method !== 'GET') return true // rename / Slack webhook
+  if (route === '/api/projects/:slug/repo' || route === '/api/projects/:slug/scan') return true // repo credentials, server-side clone
+  if (route === '/api/projects/:slug/digest/send') return true // outbound Slack message
   return false
+}
+
+/**
+ * The pattern of the route the router actually matched, e.g. `/api/projects/:slug`. Every access decision is made on
+ * this, never on `req.url`: the router percent-decodes the path and accepts absolute-form targets, so the raw URL
+ * can be spelled many ways that reach the same handler. Undefined when no route matched (the request ends in a 404).
+ */
+function matchedRoute(req: FastifyRequest): string | undefined {
+  return req.routeOptions.url
 }
 
 export interface GateDeps {
@@ -63,13 +72,12 @@ function deny(reply: FastifyReply, code: number, error: string) {
 }
 
 /** Slug a token-authenticated request is about, when it can be known before the body is parsed. */
-async function requestSlug(req: FastifyRequest, deps: GateDeps): Promise<string | null | undefined> {
+async function requestSlug(req: FastifyRequest, route: string, deps: GateDeps): Promise<string | null | undefined> {
   const params = (req.params ?? {}) as Record<string, string | undefined>
   if (params.slug) return params.slug
-  const path = req.url.split('?')[0]
-  if (path === '/api/runs' && req.method === 'GET') return (req.query as { project?: string })?.project ?? null
-  if (path === '/api/runs' && req.method === 'POST') return undefined // slug is in the body; checked in preHandler
-  if (params.id && path.startsWith('/api/runs/')) return deps.runSlug(params.id)
+  if (route === '/api/runs' && (req.method === 'GET' || req.method === 'HEAD')) return (req.query as { project?: string })?.project ?? null
+  if (route === '/api/runs' && req.method === 'POST') return undefined // slug is in the body; checked in preHandler
+  if (params.id && route.startsWith('/api/runs/')) return deps.runSlug(params.id)
   return null
 }
 
@@ -79,10 +87,10 @@ export function registerAuthGate(app: FastifyInstance, deps: GateDeps = defaultD
   }
 
   app.addHook('onRequest', async (req, reply) => {
-    const path = req.url.split('?')[0]
-    if (!path.startsWith('/api/')) return
+    const route = matchedRoute(req)
+    if (!route?.startsWith('/api/')) return
     if (deps.insecureNoAuth) { req.auth = { kind: 'admin' }; return }
-    if (PUBLIC.has(path)) return
+    if (PUBLIC.has(route)) return
 
     if (!process.env.ADMIN_PASSWORD) {
       return deny(reply, 503, 'ADMIN_PASSWORD is not configured; the API refuses all requests until it is set')
@@ -100,9 +108,9 @@ export function registerAuthGate(app: FastifyInstance, deps: GateDeps = defaultD
 
     const slug = await deps.tokenSlug(raw)
     if (!slug) return deny(reply, 403, 'Invalid API token')
-    if (adminOnly(req.method, path)) return deny(reply, 403, 'This endpoint requires an admin session')
+    if (adminOnly(req.method, route)) return deny(reply, 403, 'This endpoint requires an admin session')
 
-    const wanted = await requestSlug(req, deps)
+    const wanted = await requestSlug(req, route, deps)
     if (wanted !== undefined && wanted !== slug) return deny(reply, 403, 'Token is not valid for this project')
     req.auth = { kind: 'token', slug }
   })
@@ -110,11 +118,16 @@ export function registerAuthGate(app: FastifyInstance, deps: GateDeps = defaultD
   // POST /api/runs carries its project in the body, which exists only after parsing.
   app.addHook('preHandler', async (req, reply) => {
     if (req.auth?.kind !== 'token') return
-    if (req.url.split('?')[0] === '/api/runs' && req.method === 'POST') {
+    if (matchedRoute(req) === '/api/runs' && req.method === 'POST') {
       const slug = (req.body as { projectSlug?: string } | undefined)?.projectSlug
       if (slug !== req.auth.slug) return deny(reply, 403, 'Token is not valid for this project')
     }
   })
+}
+
+/** Second line of defence for plugins whose routes serve project tokens as well as admins. */
+export async function requireAuth(req: FastifyRequest, reply: FastifyReply) {
+  if (!req.auth) return deny(reply, 401, 'Authentication required')
 }
 
 export function requireAdmin(req: FastifyRequest, reply: FastifyReply): boolean {

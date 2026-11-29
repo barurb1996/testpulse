@@ -5,6 +5,7 @@ import { db } from '../db/index.js'
 import { projects, runs, issues, ignores, runEndpoints, coverageTargets, scenarioRuns, gapSuggestions, projectDocs } from '../db/schema.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
 import { isAllowedWebhookUrl, postWebhook } from '../webhook.js'
+import { requireAdmin, requireAuth } from '../gate.js'
 
 const intakeSchema = z.object({
   projectSlug: z.string().min(1),
@@ -227,6 +228,8 @@ async function fireSlackWebhookIfNeeded(
 }
 
 export async function runsRoutes(app: FastifyInstance) {
+  app.addHook('preHandler', requireAuth)
+
   app.get('/api/projects', async () => {
     const rows = await db
       .select({
@@ -520,6 +523,7 @@ export async function runsRoutes(app: FastifyInstance) {
   })
 
   app.patch('/api/projects/:slug', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
@@ -825,6 +829,7 @@ export async function runsRoutes(app: FastifyInstance) {
   })
 
   app.post('/api/projects/:slug/digest/send', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }

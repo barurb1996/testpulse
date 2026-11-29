@@ -4,6 +4,7 @@ import { and, eq, inArray } from 'drizzle-orm'
 import Anthropic from '@anthropic-ai/sdk'
 import { db } from '../db/index.js'
 import { projects, coverageTargets, runs, runEndpoints, gapSuggestions, projectDocs } from '../db/schema.js'
+import { requireAuth } from '../gate.js'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -176,6 +177,8 @@ const CODEBASE_TOOL = {
 }
 
 export async function gapsRoutes(app: FastifyInstance) {
+  app.addHook('preHandler', requireAuth)
+
   app.post('/api/projects/:slug/codebase-scan', { bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
     const { slug } = req.params as { slug: string }
     const body = (req.body ?? {}) as { codebaseSummary?: string; fileCount?: number }
