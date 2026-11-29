@@ -15,6 +15,7 @@
 ## Data and outbound calls
 
 - Repo tokens, Slack webhooks and the MFA secret are AES-256-GCM encrypted at rest (`ENCRYPTION_KEY`; startup fails in production without it).
+- Source code and documents are redacted for credentials before upload and again before any LLM call. Redaction is pattern based: it lowers the risk, it does not guarantee that no secret gets through.
 - Outbound webhooks only go to allow-listed https hosts, without redirects.
 - Server-side repo scans: https URLs only, no embedded credentials, hosts resolving to private addresses are refused, clone credentials are passed via git config in the
   environment (not argv/URL), symlinks are disabled, configured paths must stay inside the clone, one scan at a time, errors are redacted before logging.
@@ -24,7 +25,9 @@
 
 - Admin sessions are in-memory: a restart logs everyone out; running several API instances would need a shared store (and a shared login limiter).
 - The login limiter can be used to lock the admin out for 15 minutes with repeated bad attempts; that is the price of resisting distributed password/TOTP guessing.
-- DNS-based SSRF checks for repo URLs resolve once before cloning; a hostile DNS server could still rebind. Run scans on a host without access to internal networks if that matters.
+- Repo clones are pinned to the DNS answers that passed the SSRF check, which needs git 2.37 or later; with an older git a hostile DNS server could rebind.
+- Access decisions are made on the matched route. A new route that serves project tokens must be registered in a plugin that uses `requireAuth`.
+- The GitHub Action installs the CLI from npm without a lockfile, so its transitive dependencies are resolved at run time (install scripts are disabled).
 - The dashboard's Content-Security-Policy must be set by whatever serves the static files; the API only sets it on its own responses.
 - Two moderate/low advisories remain in dev-only tooling (esbuild via `tsx` / `drizzle-kit`); none in production dependencies.
 - Login and MFA flows were covered by unit tests of the gate, limiter and session store, but not exercised end-to-end against a database (none was available in the development environment).

@@ -12,7 +12,10 @@
 | `PORT` | | API port (default `3001`) |
 | `HOST` | | Bind address (default `0.0.0.0`) |
 | `CORS_ORIGIN` | | Dashboard origin(s) when served from a different origin than the API (default: same-origin only) |
-| `TRUST_PROXY` | | `true` behind a reverse proxy so rate limits and login lockouts use the real client IP |
+| `TRUST_PROXY` | | `true` (one proxy) or the number of reverse proxies, so rate limits and login lockouts use the real client IP |
+| `GAP_ANALYZE_MAX_ENDPOINTS` | | Most endpoints one gap-analysis request sends to the model (default `100`) |
+| `COVERAGE_BASE_PATHS` | | Base paths your tests put in front of spec paths, comma separated; `/api`, `/rest` and `/vN` are built in |
+| `HISTORY_RUN_LIMIT` | | Latest runs that flaky, slowest, health and coverage history are computed from (default `200`) |
 | `WEBHOOK_ALLOWED_HOSTS` | | Extra hosts allowed for outbound webhooks (`hooks.slack.com` always allowed) |
 | `ANTHROPIC_API_KEY` | | Required for LLM gap analysis |
 | `ENCRYPTION_KEY` | ✓ (prod) | 64 hex chars for AES-256-GCM column encryption. Generate: `openssl rand -hex 32`. Startup fails in production without it |

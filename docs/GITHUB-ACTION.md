@@ -50,5 +50,7 @@ Pin the action to a full commit SHA if your policy requires it (`uses: barurb199
 ## Notes
 
 - Inputs reach the script as environment variables, never through string interpolation into a shell, so a branch name or path cannot inject commands.
+- The analysed repository's `.testpulse/config.json` and `ignores.json` apply, so a pull request can switch rules off or ignore findings.
+  If the gate must resist that, require review for changes under `.testpulse/` (for example with CODEOWNERS).
 - Nothing leaves the runner except the optional `api-url` push and the GitHub API calls (comment, code scanning).
 - The logic lives in `action/run.mjs` and is covered by `action/run.test.mjs`; `.github/workflows/dogfood.yml` runs the Action against `examples/` on every push.

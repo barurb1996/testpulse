@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Security — update self-hosted servers
+- **Authentication bypass fixed.** The API authorized requests by their raw URL while the router decodes it, so anonymous callers could read and change project data, and project tokens could reach some admin-only routes. Update, then rotate project tokens and the Slack webhook if the server was reachable by others.
+- Client-supplied path globs could block the server (ReDoS); `X-Forwarded-For` could evade rate limits with `TRUST_PROXY=true` (it now means one proxy, or give the number); a project token could delete other projects' documents; MFA codes could be guessed without limit by a signed-in session; tighter SSRF, repository path, stored-secret and Slack handling.
+- LLM spend is capped per request and `forceRefresh` needs an admin session.
+
+### Security — CLI and Action
+- `karate-hardcoded-auth-token` printed the credential it found. If it ran on real credentials, rotate them and remove old CI logs and PR comments.
+- Wider credential redaction, applied to every finding message and to `scan-codebase` and `ingest-docs` uploads. Basic auth, quoted JSON keys and typed declarations are now detected.
+- `judge` follows imports only inside the git repository; its cache moved to the user cache directory (`TESTPULSE_CACHE_DIR`).
+- The Action no longer lets analysed code issue workflow commands.
+
+### Fixed
+- Quality gate: `--changed-since` with non-ASCII names or symlinks, `test.describe.only`, JSX specs, unparsable files counted as clean, truncated piped output, SARIF not uploaded on failure.
+- `node_modules` and build output are no longer analysed. A `.testpulse` directory counts only if it holds `config.json` or `ignores.json`.
+- `security-coverage` no longer drops repeated calls or treats a leading base URL variable as a path segment.
+- Dashboard: coverage path matching (extra prefixes other than `/api`, `/rest`, `/vN` now need `COVERAGE_BASE_PATHS`), repository scan score, atomic run storage, p95, history limited to the latest `HISTORY_RUN_LIMIT` runs, per-project panel state, repository and webhook settings.
+
 ## 0.4.0 — 2026-11-27
 
 Fewer false alarms on large real suites, a score that means something on them, and early Selenium support.

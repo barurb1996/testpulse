@@ -15,6 +15,9 @@
 | `--output <file>` | Write sarif/json to a file |
 | `--changed-since <ref>` | Only report files changed vs a git ref (CI: `fetch-depth: 0`) |
 
+`node_modules`, `dist`, `build`, `target` and Playwright report directories are not analysed. A file that cannot be parsed is listed under
+"Could not be analysed" and does not count as clean; it does not change the exit code.
+
 ## Subcommands
 
 ```bash
