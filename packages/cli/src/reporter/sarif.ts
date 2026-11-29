@@ -62,7 +62,8 @@ export function toJson(results: AnalysisResult[], rootDir: string, score: number
     files: results.map(r => ({
       file: path.relative(rootDir, r.file).replace(/\\/g, '/'),
       issues: r.issues,
-      ...(r.tests !== undefined ? { tests: r.tests } : {})
+      ...(r.tests !== undefined ? { tests: r.tests } : {}),
+      ...(r.parseError ? { parseError: r.parseError } : {})
     }))
   }
 }

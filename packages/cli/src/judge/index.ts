@@ -6,6 +6,7 @@ import path from 'path'
 import { parse } from '@typescript-eslint/typescript-estree'
 import { extractTestCases } from '../parsers/playwright-model.js'
 import { parseFeature } from '../parsers/karate.js'
+import { isJsxFile } from '../parsers/jsx.js'
 import { redactSecrets } from '../rules/security-hygiene.js'
 import { callJudge, type Evaluation } from './client.js'
 import { PROMPT_VERSION } from './prompt.js'
@@ -84,7 +85,7 @@ function listTests(source: string, filePath: string): Array<{ name: string; line
     return parseFeature(source).scenarios.map(s => ({ name: s.name, line: s.line }))
   }
   try {
-    const ast = parse(source, { loc: true, range: true, jsx: false })
+    const ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
     return extractTestCases(ast, source).map(t => ({ name: t.name, line: t.line }))
   } catch {
     return []

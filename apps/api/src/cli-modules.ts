@@ -6,7 +6,7 @@
  */
 export interface CliEngine {
   analyzeDirectory: (dir: string, opts?: { skipIgnores?: boolean }) => Promise<{
-    results: Array<{ file: string; tests?: number; issues: Array<{ line: number; rule: string; severity: string; message: string; fingerprint?: string; scenarioName?: string }> }>
+    results: Array<{ file: string; tests?: number; parseError?: string; issues: Array<{ line: number; rule: string; severity: string; message: string; fingerprint?: string; scenarioName?: string }> }>
     endpoints?: Array<{ verb: string; path: string; file?: string; line?: number; scenarioName?: string }>
   }>
   scanCodebase: (dir: string) => Promise<Array<{ relativePath: string; layer: string; content: string }>>

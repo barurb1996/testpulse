@@ -23,7 +23,7 @@ export function summarizeScan(outcome: Outcome, repoRoot: string, computeScore: 
   const { score } = computeScore({
     tests: outcome.results.reduce((n, r) => n + (r.tests ?? 0), 0),
     files: outcome.results.length,
-    cleanFiles: outcome.results.filter(r => r.issues.length === 0).length,
+    cleanFiles: outcome.results.filter(r => r.issues.length === 0 && !r.parseError).length,
     critical,
     warning: count('warning'),
     info: count('info')

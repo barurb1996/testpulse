@@ -22,10 +22,12 @@ export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): S
   const critical = all.filter(i => i.severity === 'critical').length
   const warning = all.filter(i => i.severity === 'warning').length
   const info = all.filter(i => i.severity === 'info').length
+  const failed = results.filter(r => r.parseError)
+  const clean = results.filter(r => r.issues.length === 0 && !r.parseError).length
   const details = computeScore({
     tests: results.reduce((n, r) => n + (r.tests ?? 0), 0),
     files: results.length,
-    cleanFiles: results.filter(r => r.issues.length === 0).length,
+    cleanFiles: clean,
     critical, warning, info
   })
   const score = details.score
@@ -45,9 +47,15 @@ export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): S
     console.log()
   }
 
+  if (failed.length > 0) {
+    console.log(`Could not be analysed (${failed.length}) — these files were NOT checked:`)
+    for (const r of failed) console.log(`  ! ${oneLine(r.file)}: ${r.parseError}`)
+    console.log()
+  }
+
   console.log(`Quality score: ${score}/100 (grade ${details.grade})`)
   console.log(`  Tests analysed:        ${details.tests}${details.tests < MIN_TESTS ? ` (scored as if ${MIN_TESTS})` : ''}`)
-  console.log(`  Clean files:           ${details.cleanFilesPercent}% (${results.filter(r => r.issues.length === 0).length}/${results.length})`)
+  console.log(`  Clean files:           ${details.cleanFilesPercent}% (${clean}/${results.length})`)
   console.log(`  Findings per 100 tests: ${details.findingsPer100Tests} (${critical} critical, ${warning} warning, ${info} info)`)
   if (critical > 0) {
     console.log(`Critical issues: ${critical} — fix before merging`)

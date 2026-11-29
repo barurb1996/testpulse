@@ -17,6 +17,8 @@ export interface AnalysisResult {
   issues: Issue[]
   /** Number of test cases found in the file; the denominator of the density score. */
   tests?: number
+  /** Why the file could not be analysed. Such a file is not a clean one. */
+  parseError?: string
 }
 
 export interface EndpointCoverage {
