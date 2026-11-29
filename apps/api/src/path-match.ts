@@ -18,6 +18,9 @@ export function configuredBasePaths(raw: string | undefined = process.env.COVERA
 
 interface Endpoint { verb: string; path: string }
 
+/** More base segments than this is not a real URL; the limit keeps the work per call small for any input. */
+const MAX_BASE_SEGMENTS = 8
+
 export function indexTargets<T extends Endpoint>(targets: T[], basePaths: string[] = configuredBasePaths()) {
   const byKey = new Map<string, T[]>()
   for (const t of targets) {
@@ -32,7 +35,7 @@ export function indexTargets<T extends Endpoint>(targets: T[], basePaths: string
     const base = basePaths.find(b => path.startsWith(`${b}/`))
     for (const candidate of base ? [path, path.slice(base.length)] : [path]) {
       const segments = candidate.slice(1).split('/')
-      for (let skip = 0; skip < segments.length; skip++) {
+      for (let skip = 0; skip < Math.min(segments.length, MAX_BASE_SEGMENTS + 1); skip++) {
         const found = byKey.get(`${verb} /${segments.slice(skip).join('/')}`)
         if (found) return found
         if (!BASE_SEGMENT.test(segments[skip])) break

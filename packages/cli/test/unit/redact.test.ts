@@ -102,3 +102,14 @@ test('a test name with line breaks cannot start a new output line', async () => 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('redaction and detection stay fast on adversarial input', () => {
+  const n = 200_000
+  for (const text of ['TOKEN'.repeat(n / 5) + '!', 'a.'.repeat(n / 2) + '!', 'password' + ' '.repeat(n) + 'x', '-----BEGIN PRIVATE KEY-----'.repeat(2000),
+    `token="${'a'.repeat(n)}`, 'a://' + ':'.repeat(n), 'API_KEY= \n'.repeat(n / 10)]) {
+    const started = Date.now()
+    redactSecrets(text)
+    scanSecurityHygiene(text)
+    assert.ok(Date.now() - started < 3000, `${text.slice(0, 30)} took ${Date.now() - started} ms`)
+  }
+})

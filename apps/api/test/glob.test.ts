@@ -25,6 +25,7 @@ test('no globs block nothing; an implausibly long path counts as blocked', () =>
 
 test('pathological globs finish quickly', () => {
   const started = Date.now()
-  assert.equal(m('**a'.repeat(60) + 'b', 'a'.repeat(MAX_PATH_LENGTH)), false)
-  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`)
+  const worst = compileGlobs(Array.from({ length: 5 }, () => '**a'.repeat(60) + 'b'))
+  for (let i = 0; i < 20; i++) assert.equal(worst('a'.repeat(MAX_PATH_LENGTH)), false)
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`)
 })

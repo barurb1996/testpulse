@@ -5,8 +5,10 @@
  */
 export const MAX_GLOBS = 50
 export const MAX_GLOB_LENGTH = 200
+/** All globs together: with the path limit this bounds the work per endpoint. */
+export const MAX_TOTAL_GLOB_LENGTH = 1000
 /** Longer paths are treated as matching: the globs block data from leaving the server, so give up on the safe side. */
-export const MAX_PATH_LENGTH = 2000
+export const MAX_PATH_LENGTH = 500
 
 type Token = { kind: 'literal'; char: string } | { kind: 'one' } | { kind: 'star' } | { kind: 'globstar' }
 

@@ -9,7 +9,7 @@ import { requireAdmin, requireAuth } from '../gate.js'
 import { loadCli } from '../cli-modules.js'
 import { indexTargets } from '../path-match.js'
 import { maxEndpointsPerRequest, planGapAnalysis, type PreviousAnalysis } from '../gap-plan.js'
-import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH } from '../glob.js'
+import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH, MAX_TOTAL_GLOB_LENGTH } from '../glob.js'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 /** Routes that spend LLM credit get a tighter rate limit than the rest of the API. */
@@ -80,7 +80,9 @@ interface EndpointCtx {
 const gapAnalyzeSchema = z.object({
   forceRefresh: z.boolean().optional(),
   dryRun: z.boolean().optional(),
-  blockedPaths: z.array(z.string().max(MAX_GLOB_LENGTH)).max(MAX_GLOBS).optional()
+  blockedPaths: z.array(z.string().max(MAX_GLOB_LENGTH)).max(MAX_GLOBS)
+    .refine(globs => globs.join('').length <= MAX_TOTAL_GLOB_LENGTH, 'blockedPaths are too long in total')
+    .optional()
 })
 
 interface Suggestion {
@@ -200,7 +202,8 @@ export async function gapsRoutes(app: FastifyInstance) {
 
     // redacted here as well as in the CLI: older clients and hand-written requests send raw source
     const { redactSecrets } = await loadCli()
-    const source = redactSecrets(String(body.codebaseSummary)).slice(0, 120_000)
+    // cut generously before redacting (bounded work on a large body), then to the prompt size
+    const source = redactSecrets(String(body.codebaseSummary).slice(0, 200_000)).slice(0, 120_000)
 
     const client = new Anthropic({ apiKey })
     const res = await client.messages.create({

@@ -35,8 +35,8 @@ const QUOTED_ASSIGNMENT = new RegExp(
   `(${SECRET_KEY}[\\w-]{0,40}["']?(?:\\s{0,5}:\\s{0,5}string(?:\\s{0,5}\\|\\s{0,5}\\w{1,20}){0,3})?\\s{0,5}[:=]\\s{0,5})(["'\`])(?![\\s,)}\\]+;])((?:(?!\\2)[^\\n]){4,500})\\2`,
   'gi'
 )
-/** `.env` and `.properties` lines: `API_KEY=…`, `spring.datasource.password=…` */
-const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|[\w-]+(?:\.[\w-]+)*\.(?:password|secret|token|api[_-]?key))[ \t]*[=:][ \t]*)(?![ \t'"`$#<{[])([^\s;,()]{6,})[ \t]*$/gm
+/** `.env` and `.properties` lines: `API_KEY=…`, `spring.datasource.password=…`. Repetitions are bounded: this runs on large client input. */
+const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key))[ \t]*[=:][ \t]*)(?![ \t'"`$#<{[])([^\s;,()]{6,})[ \t]*$/gm
 
 /** Values that point at a secret kept elsewhere, or are plainly not one. */
 const NOT_A_SECRET = /^(?:\$\{|#\(|<|\{\{|process\.env|\/|https?:\/\/(?![^/]*@)|\*{3,}|\[REDACTED\])/i

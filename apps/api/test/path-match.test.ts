@@ -22,6 +22,12 @@ test('base prefixes are accepted, other prefixes are different endpoints', () =>
   assert.deepEqual(hit('GET', '/billing/users'), [])
 })
 
+test('a pathological path is matched in bounded time', () => {
+  const started = Date.now()
+  assert.deepEqual(hit('GET', '/v1'.repeat(200_000)), [])
+  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`)
+})
+
 test('the most specific path wins and the verb must match', () => {
   assert.deepEqual(hit('GET', '/api/admin/users'), ['/admin/users'])
   assert.deepEqual(hit('GET', '/api/health'), ['/api/health'])
