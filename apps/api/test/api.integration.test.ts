@@ -167,6 +167,10 @@ test('stored secrets are encrypted at rest', { skip }, async () => {
   const [row] = await db.select().from(projects).where(eq(projects.slug, slugA))
   assert.ok(row.repoToken && !row.repoToken.includes('ghp_plaintext'), 'repo token must not be stored in clear')
   assert.match(row.repoToken!, /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/)
+  for (const body of [{}, { name: 'A' }]) {
+    const patched = await call('PATCH', `/api/projects/${slugA}`, { token: adminToken, body })
+    assert.ok(!('repoToken' in patched.body.project), 'a project response must not carry stored secrets')
+  }
   const shown = await call('GET', `/api/projects/${slugA}/repo`, { token: adminToken })
   assert.equal(shown.body.hasToken, true)
   assert.ok(!JSON.stringify(shown.body).includes('ghp_'))

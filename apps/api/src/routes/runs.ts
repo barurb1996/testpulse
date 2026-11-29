@@ -8,6 +8,7 @@ import { isAllowedWebhookUrl, postWebhook, slackText } from '../webhook.js'
 import { requireAdmin, requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
 import { storeRun } from '../db/store-run.js'
+import { publicProject } from '../project-view.js'
 import { chunked } from '../db/chunks.js'
 import { indexTargets } from '../path-match.js'
 import { recentRunIds } from '../db/history.js'
@@ -596,14 +597,14 @@ export async function runsRoutes(app: FastifyInstance) {
         : null
     }
 
-    if (Object.keys(updates).length === 0) return { project }
+    if (Object.keys(updates).length === 0) return { project: publicProject(project) }
 
     const [updated] = await db
       .update(projects)
       .set(updates)
       .where(eq(projects.id, project.id))
       .returning()
-    return { project: { ...updated, slackWebhookUrl: updated.slackWebhookUrl ? '<configured>' : null } }
+    return { project: publicProject(updated) }
   })
 
   app.get('/api/runs/:id/scenarios', async (req, reply) => {

@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Security — update self-hosted servers
-- **Authentication bypass fixed.** The API authorized requests by their raw URL while the router decodes it, so anonymous callers could read and change project data, and project tokens could reach some admin-only routes. Update, then rotate project tokens and the Slack webhook if the server was reachable by others.
+- **Authentication bypass fixed.** The API authorized requests by their raw URL while the router decodes it, so anonymous callers could read and change project data, and project tokens could reach some admin-only routes. `PATCH /api/projects/:slug` also returned the stored repository token and Slack webhook (encrypted when `ENCRYPTION_KEY` is set, otherwise in clear). If untrusted people could reach the server: update, check that the configured webhook is yours, and without `ENCRYPTION_KEY` replace the repository token and webhook. Project API tokens were not exposed.
 - Client-supplied path globs could block the server (ReDoS); `X-Forwarded-For` could evade rate limits with `TRUST_PROXY=true` (it now means one proxy, or give the number); a project token could delete other projects' documents; MFA codes could be guessed without limit by a signed-in session; tighter SSRF, repository path, stored-secret and Slack handling.
 - LLM spend is capped per request and `forceRefresh` needs an admin session.
 
