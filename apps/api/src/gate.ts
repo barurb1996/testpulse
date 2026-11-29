@@ -4,6 +4,7 @@ import { db } from './db/index.js'
 import { apiTokens, projects, runs } from './db/schema.js'
 import { hashToken } from './auth.js'
 import { sessions } from './session.js'
+import { isUuid } from './ids.js'
 
 export type AuthContext = { kind: 'admin' } | { kind: 'token'; slug: string }
 
@@ -56,7 +57,7 @@ export const defaultDeps: GateDeps = {
     return row.slug
   },
   async runSlug(runId) {
-    if (!/^[0-9a-f-]{36}$/i.test(runId)) return null
+    if (!isUuid(runId)) return null
     const [row] = await db
       .select({ slug: projects.slug })
       .from(runs)

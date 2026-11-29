@@ -5,6 +5,7 @@ import { db } from '../db/index.js'
 import { projects, runs, apiTokens } from '../db/schema.js'
 import { generateToken, hashToken } from '../auth.js'
 import { requireAdmin } from '../gate.js'
+import { isUuid } from '../ids.js'
 
 export async function adminRoutes(app: FastifyInstance) {
   // The global auth gate already rejects anonymous callers; this keeps the plugin safe if mounted elsewhere.
@@ -115,6 +116,7 @@ export async function adminRoutes(app: FastifyInstance) {
 
   app.delete('/api/admin/tokens/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'not found' } }
     await db.delete(apiTokens).where(eq(apiTokens.id, id))
     reply.code(200)
     return { deleted: id }

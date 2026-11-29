@@ -105,6 +105,13 @@ test('failure limiter locks one IP after 5 failures and everyone after 20 global
   assert.equal(l.retryAfter('2.2.2.2'), 0)
 })
 
+test('spraying many addresses does not lift the global lock', () => {
+  const l = new FailureLimiter(5, 20, 900_000, 900_000, () => 0)
+  for (let i = 0; i < 20; i++) l.recordFailure(`9.9.9.${i}`)
+  for (let i = 0; i < 10_500; i++) l.retryAfter(`spray-${i}`)
+  assert.ok(l.retryAfter('2.2.2.2') > 0)
+})
+
 test('sessions expire after the idle and absolute limits', () => {
   let now = 0
   const s = new SessionStore(() => now)

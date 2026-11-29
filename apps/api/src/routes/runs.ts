@@ -6,6 +6,7 @@ import { projects, runs, issues, ignores, runEndpoints, coverageTargets, scenari
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
 import { isAllowedWebhookUrl, postWebhook } from '../webhook.js'
 import { requireAdmin, requireAuth } from '../gate.js'
+import { isUuid } from '../ids.js'
 
 const intakeSchema = z.object({
   projectSlug: z.string().min(1),
@@ -471,14 +472,21 @@ export async function runsRoutes(app: FastifyInstance) {
   })
 
   app.delete('/api/projects/:slug/docs/:docId', async (req, reply) => {
-    const { docId } = req.params as { docId: string }
-    await db.delete(projectDocs).where(eq(projectDocs.id, docId))
+    const { slug, docId } = req.params as { slug: string; docId: string }
+    const project = await findProjectBySlug(slug)
+    if (!project || !isUuid(docId)) { reply.code(404); return { error: 'not found' } }
+    // scoped to the project in the URL: that is the project the caller was authorized for
+    const deleted = await db.delete(projectDocs)
+      .where(and(eq(projectDocs.id, docId), eq(projectDocs.projectId, project.id)))
+      .returning({ id: projectDocs.id })
+    if (deleted.length === 0) { reply.code(404); return { error: 'not found' } }
     reply.code(200)
     return { deleted: docId }
   })
 
   app.get('/api/runs/:id/regressions', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const [run] = await db.select().from(runs).where(eq(runs.id, id))
     if (!run) { reply.code(404); return { error: 'run not found' } }
 
@@ -639,6 +647,7 @@ export async function runsRoutes(app: FastifyInstance) {
 
   app.get('/api/runs/:id/scenarios', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const rows = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, id))
     if (rows.length === 0) { reply.code(200); return { scenarios: [], counts: { pass: 0, fail: 0, skip: 0, error: 0 } } }
     const counts = { pass: 0, fail: 0, skip: 0, error: 0 }
@@ -1010,6 +1019,7 @@ export async function runsRoutes(app: FastifyInstance) {
 
   app.get('/api/runs/:id/timing-changes', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const [run] = await db.select().from(runs).where(eq(runs.id, id))
     if (!run) { reply.code(404); return { error: 'run not found' } }
 
@@ -1328,6 +1338,7 @@ export async function runsRoutes(app: FastifyInstance) {
 
   app.get('/api/runs/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const [run] = await db
       .select({
         id: runs.id,
