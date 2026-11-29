@@ -5,7 +5,7 @@ import { writeFileSync } from 'fs'
 import { readFile } from 'fs/promises'
 import { scanAiAppCoverage } from './security/ai-app-coverage.js'
 import { analyseTools, listToolsHttp, listToolsStdio } from './mcp/audit.js'
-import { judgeFile, type JudgedFile } from './judge/index.js'
+import { judgeFile, type JudgedFile, defaultCacheDir } from './judge/index.js'
 import { toSarif, toJson } from './reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from './security/coverage.js'
 import { analyzeDirectory as analyzeForCoverage } from './analyzer.js'
@@ -212,12 +212,13 @@ async function runJudge(args: string[]): Promise<void> {
 
   log(`\nTestpulse judge — ${candidates.length} file(s), model ${cfg.model}${skipped ? ` (${skipped} more skipped by --max-files)` : ''}\n`)
 
-  const cacheDir = useCache ? path.join(dir, '.testpulse', 'cache', 'judge') : undefined
+  const cacheDir = useCache ? defaultCacheDir() : undefined
+  const rootDir = reportRoot(dir)
   const judged: JudgedFile[] = []
   let judgeFailures = 0
   for (const c of candidates) {
     try {
-      const j = await judgeFile(c.file, c.issues, { ...cfg, cacheDir })
+      const j = await judgeFile(c.file, c.issues, { ...cfg, cacheDir, rootDir })
       if (j) judged.push(j)
     } catch (err) {
       judgeFailures++
@@ -256,7 +257,8 @@ async function runJudgeEval(args: string[]): Promise<void> {
   const dir = path.resolve(process.cwd(), dirArg ?? '.')
   const labels = JSON.parse(await readFile(labelsPath, 'utf-8')) as Array<{ file: string; name: string; score: number }>
   const cfg = judgeSetup('judge-eval')
-  const cacheDir = path.join(dir, '.testpulse', 'cache', 'judge')
+  const cacheDir = defaultCacheDir()
+  const rootDir = reportRoot(dir)
 
   const byFile = new Map<string, typeof labels>()
   for (const l of labels) byFile.set(l.file, [...(byFile.get(l.file) ?? []), l])
@@ -264,7 +266,7 @@ async function runJudgeEval(args: string[]): Promise<void> {
   let n = 0, exact = 0, within1 = 0, absErr = 0, missing = 0
   const confusion = new Map<string, number>()
   for (const [file, ls] of byFile) {
-    const j = await judgeFile(path.resolve(dir, file), [], { ...cfg, cacheDir })
+    const j = await judgeFile(path.resolve(dir, file), [], { ...cfg, cacheDir, rootDir })
     for (const l of ls) {
       const e = j?.evaluations.find(x => x.test_name === l.name)
       if (!e) { missing++; continue }

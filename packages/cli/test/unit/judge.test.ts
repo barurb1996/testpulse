@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'http'
-import { mkdtemp, mkdir, rm, writeFile } from 'fs/promises'
+import { mkdtemp, mkdir, rm, writeFile, symlink } from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import { callJudge } from '../../src/judge/client.js'
@@ -54,6 +54,31 @@ test('judge client: retries transient 5xx/529, fails fast on 401 without echoing
   assert.equal(hits, 1, 'no retry on an auth error')
   mode = 'garbage'
   await assert.rejects(() => callJudge('x', opts()), /structured/)
+})
+
+test('judgeFile: imports are never followed outside the project root or into non-source files', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-judge-root-'))
+  try {
+    const root = path.join(dir, 'project')
+    await mkdir(path.join(root, 'tests'), { recursive: true })
+    await mkdir(path.join(root, 'src'))
+    await writeFile(path.join(dir, 'outside.ts'), 'export const a = "OUTSIDE-ROOT-MARKER"')
+    await writeFile(path.join(root, 'src', 'notes.env'), 'DOTENV-MARKER')
+    await writeFile(path.join(root, 'src', 'cart.ts'), 'export const b = "INSIDE-ROOT-MARKER"')
+    await symlink(path.join(dir, 'outside.ts'), path.join(root, 'src', 'link.ts'))
+    const f = path.join(root, 'tests', 'a.spec.ts')
+    await writeFile(f, [
+      "import { test } from '@playwright/test'",
+      "import { a } from '../../outside'", "import x from '../src/notes.env'", "import { c } from '../src/link'",
+      "import { b } from '../src/cart'", "test('t', async () => {})"
+    ].join('\n'))
+    mode = 'ok'; received.length = 0
+    await judgeFile(f, [], { ...opts(), rootDir: root })
+    assert.ok(received[0].includes('INSIDE-ROOT-MARKER'))
+    assert.ok(!received[0].includes('OUTSIDE-ROOT-MARKER') && !received[0].includes('DOTENV-MARKER'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('judgeFile: secrets are redacted before sending, results are cached by content', async () => {

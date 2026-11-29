@@ -1,5 +1,5 @@
 import { RULE_REGISTRY } from '../rule-registry.js'
-import { readFile } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
 import path from 'path'
 import type { IssueSeverity } from '../types.js'
 
@@ -56,11 +56,12 @@ async function findConfigDir(startDir: string): Promise<string | null> {
   let dir = startDir
   while (true) {
     const candidate = path.join(dir, '.testpulse')
-    try {
-      const { stat } = await import('fs/promises')
-      const s = await stat(candidate)
-      if (s.isDirectory()) return candidate
-    } catch { /* continue walking up */ }
+    // only a directory that configures something counts; a bare one (say, an old cache) must not hide the project's
+    for (const name of ['config.json', 'ignores.json']) {
+      try {
+        if ((await stat(path.join(candidate, name))).isFile()) return candidate
+      } catch { /* continue looking */ }
+    }
     const parent = path.dirname(dir)
     if (parent === dir) return null
     dir = parent
