@@ -86,7 +86,8 @@ runs:
       run: node "$GITHUB_ACTION_PATH/action/run.mjs"
 
     - name: Upload SARIF to code scanning
-      if: ${{ inputs.upload-sarif == 'true' && steps.run.outputs.sarif-file != '' }}
+      # without a status function the step is skipped after a failed gate, exactly when annotations matter most
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-file != '' }}
       uses: github/codeql-action/upload-sarif@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3
       with:
         sarif_file: ${{ steps.run.outputs.sarif-file }}
