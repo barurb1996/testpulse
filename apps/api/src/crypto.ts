@@ -28,7 +28,7 @@ export function decrypt(ciphertext: string): string {
   const iv = Buffer.from(ivHex, 'hex')
   const enc = Buffer.from(encHex, 'hex')
   const tag = Buffer.from(tagHex, 'hex')
-  const decipher = createDecipheriv(ALGO, key, iv)
+  const decipher = createDecipheriv(ALGO, key, iv, { authTagLength: TAG_LEN })
   decipher.setAuthTag(tag)
   return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8')
 }
@@ -43,9 +43,15 @@ export function encryptIfNeeded(plaintext: string | null | undefined): string | 
   return encrypt(plaintext)
 }
 
+/**
+ * The stored secret in clear, or null when it is encrypted and cannot be decrypted (key missing or wrong). The
+ * ciphertext is never handed out as if it were the secret. Values stored before encryption was enabled pass through.
+ */
 export function decryptIfNeeded(value: string | null | undefined): string | null {
   if (!value) return null
-  if (!process.env.ENCRYPTION_KEY) return value
   if (!isEncrypted(value)) return value
-  try { return decrypt(value) } catch { return value }
+  try { return decrypt(value) } catch {
+    console.error('a stored secret could not be decrypted: check ENCRYPTION_KEY')
+    return null
+  }
 }

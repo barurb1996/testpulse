@@ -126,6 +126,28 @@ test('project tokens cannot reach admin-only endpoints', { skip }, async () => {
   ] as const) assert.equal((await call(m, u, { token: tokenA, body: b })).status, 403, `${m} ${u}`)
 })
 
+test('a token cannot delete another project\'s document through its own project URL', { skip }, async () => {
+  const doc = { filename: 'b-only.md', contentText: 'x', chunks: [{ index: 0, heading: null, text: 'x' }], charCount: 1 }
+  const made = await call('POST', `/api/projects/${slugB}/docs`, { token: tokenB, body: doc })
+  assert.equal(made.status, 201)
+  assert.equal((await call('DELETE', `/api/projects/${slugA}/docs/${made.body.id}`, { token: tokenA })).status, 404)
+  assert.equal((await call('GET', `/api/projects/${slugB}/docs`, { token: tokenB })).body.docs.length, 1)
+  assert.equal((await call('DELETE', `/api/projects/${slugB}/docs/not-a-uuid`, { token: tokenB })).status, 404)
+  assert.equal((await call('DELETE', `/api/projects/${slugB}/docs/${made.body.id}`, { token: tokenB })).status, 200)
+})
+
+test('MFA codes cannot be guessed without limit, even with a session', { skip }, async () => {
+  const { loginLimiter } = await import('../src/limiter.js')
+  loginLimiter.reset()
+  try {
+    const guess = () => call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: '000000' }, ip: '203.0.113.8' })
+    await call('POST', '/api/admin/mfa/setup', { token: adminToken })
+    for (let i = 0; i < 5; i++) assert.equal((await guess()).status, 403)
+    assert.equal((await guess()).status, 429)
+    assert.equal((await call('POST', '/api/admin/mfa/disable', { token: adminToken, body: { code: '000000' }, ip: '203.0.113.8' })).status, 429)
+  } finally { loginLimiter.reset() }
+})
+
 test('outbound and clone targets are validated server-side', { skip }, async () => {
   const hook = await call('PATCH', `/api/projects/${slugA}`, { token: adminToken, body: { slackWebhookUrl: 'https://evil.example.com/x' } })
   assert.equal(hook.status, 400)
@@ -145,6 +167,10 @@ test('stored secrets are encrypted at rest', { skip }, async () => {
   const [row] = await db.select().from(projects).where(eq(projects.slug, slugA))
   assert.ok(row.repoToken && !row.repoToken.includes('ghp_plaintext'), 'repo token must not be stored in clear')
   assert.match(row.repoToken!, /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/)
+  for (const body of [{}, { name: 'A' }]) {
+    const patched = await call('PATCH', `/api/projects/${slugA}`, { token: adminToken, body })
+    assert.ok(!('repoToken' in patched.body.project), 'a project response must not carry stored secrets')
+  }
   const shown = await call('GET', `/api/projects/${slugA}/repo`, { token: adminToken })
   assert.equal(shown.body.hasToken, true)
   assert.ok(!JSON.stringify(shown.body).includes('ghp_'))
@@ -183,6 +209,20 @@ test('brute force: 5 failures lock the address, even for the right password', { 
     assert.equal(locked.status, 429)
     assert.ok(Number(locked.headers['retry-after']) > 0)
   } finally { loginLimiter.reset() }
+})
+
+test('a large push is stored completely', { skip }, async () => {
+  const issues = Array.from({ length: 9000 }, (_, i) => ({ file: 'a.spec.ts', line: i + 1, rule: 'no-assertion', severity: 'info', message: 'm' }))
+  const pushed = await call('POST', '/api/runs', { token: tokenA, body: { projectSlug: slugA, score: 10, filesScanned: 1, issues } })
+  assert.equal(pushed.status, 201)
+  assert.equal((await call('GET', `/api/runs/${pushed.body.runId}`, { token: tokenA })).body.issues.length, 9000)
+})
+
+test('odd query parameters are answered, not crashed on; history views stay available', { skip }, async () => {
+  const get = (u: string) => call('GET', u, { token: tokenA })
+  assert.equal((await get(`/api/runs?project=${slugA}&limit=abc`)).status, 400)
+  for (const u of ['digest?days=abc', 'slowest?limit=abc', 'flaky?minRuns=abc', 'health', 'coverage', 'coverage-history', 'coverage-trend'])
+    assert.equal((await get(`/api/projects/${slugA}/${u}`)).status, 200, u)
 })
 
 test('errors do not leak internals', { skip }, async () => {

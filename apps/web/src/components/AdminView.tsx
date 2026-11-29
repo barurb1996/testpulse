@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ensureOk } from '../api.js'
 
 interface AdminProject {
   id: string
@@ -15,7 +16,7 @@ interface Token {
   createdAt: string
 }
 
-export function AdminView() {
+export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void }) {
   const [projects, setProjects] = useState<AdminProject[]>([])
   const [error, setError] = useState<string | null>(null)
   const [newSlug, setNewSlug] = useState('')
@@ -28,67 +29,80 @@ export function AdminView() {
   const [newTokenName, setNewTokenName] = useState('ci')
   const [generatedToken, setGeneratedToken] = useState<string | null>(null)
 
-  const headers: Record<string, string> = { 'content-type': 'application/json' }
-
-  async function loadProjects() {
-    const res = await fetch('/api/admin/projects', { headers })
-    if (!res.ok) { setError('Failed to load'); return }
-    const data = await res.json() as { projects: AdminProject[] }
-    setProjects(data.projects)
+  async function request<T>(url: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const res = await fetch(url, {
+      method: init.method,
+      headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body)
+    })
+    await ensureOk(res)
+    return await res.json() as T
   }
 
-  useEffect(() => { loadProjects() }, [])
+  /** Every action reports its own failure; nothing is shown as done unless the server said so. */
+  async function attempt(what: string, action: () => Promise<void>) {
+    setError(null)
+    try { await action() } catch (e) { setError(`${what} failed: ${e instanceof Error ? e.message : String(e)}`) }
+  }
+
+  async function loadProjects() {
+    setProjects((await request<{ projects: AdminProject[] }>('/api/admin/projects')).projects)
+  }
+
+  async function fetchTokens(slug: string) {
+    setTokens((await request<{ tokens: Token[] }>(`/api/admin/projects/${encodeURIComponent(slug)}/tokens`)).tokens)
+  }
+
+  useEffect(() => { attempt('Loading projects', loadProjects) }, [])
 
   async function createProject() {
     if (!newSlug) return
     setCreating(true)
     setCreatedToken(null)
-    const res = await fetch('/api/admin/projects', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ slug: newSlug, name: newName || newSlug })
+    await attempt('Creating the project', async () => {
+      const data = await request<{ token?: string }>('/api/admin/projects', { method: 'POST', body: { slug: newSlug, name: newName || newSlug } })
+      setCreatedToken(data.token ?? null)
+      setNewSlug('')
+      setNewName('')
+      await loadProjects()
+      onProjectsChanged()
     })
-    const data = await res.json() as { token?: string; error?: string }
-    if (!res.ok) { setError(data.error ?? 'Failed'); setCreating(false); return }
-    setCreatedToken(data.token ?? null)
-    setNewSlug('')
-    setNewName('')
     setCreating(false)
-    await loadProjects()
   }
 
   async function deleteProject(slug: string) {
     if (!confirm(`Delete project "${slug}" and all its data? This cannot be undone.`)) return
-    await fetch(`/api/admin/projects/${slug}`, { method: 'DELETE', headers })
-    if (selectedProject === slug) { setSelectedProject(null); setTokens([]) }
-    await loadProjects()
+    await attempt('Deleting the project', async () => {
+      await request(`/api/admin/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' })
+      if (selectedProject === slug) { setSelectedProject(null); setTokens([]) }
+      await loadProjects()
+      onProjectsChanged()
+    })
   }
 
   async function loadTokens(slug: string) {
     setSelectedProject(slug)
+    setTokens([])
     setGeneratedToken(null)
-    const res = await fetch(`/api/admin/projects/${slug}/tokens`, { headers })
-    if (!res.ok) return
-    const data = await res.json() as { tokens: Token[] }
-    setTokens(data.tokens)
+    await attempt('Loading tokens', () => fetchTokens(slug))
   }
 
   async function generateNewToken() {
     if (!selectedProject) return
     setGeneratedToken(null)
-    const res = await fetch(`/api/admin/projects/${selectedProject}/tokens`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ name: newTokenName || 'default' })
+    await attempt('Generating the token', async () => {
+      const data = await request<{ token: string }>(`/api/admin/projects/${encodeURIComponent(selectedProject)}/tokens`, { method: 'POST', body: { name: newTokenName || 'default' } })
+      setGeneratedToken(data.token)
+      await fetchTokens(selectedProject)
     })
-    const data = await res.json() as { token?: string }
-    if (data.token) setGeneratedToken(data.token)
-    await loadTokens(selectedProject)
   }
 
-  async function deleteToken(id: string) {
-    await fetch(`/api/admin/tokens/${id}`, { method: 'DELETE', headers })
-    if (selectedProject) await loadTokens(selectedProject)
+  async function revokeToken(token: Token) {
+    if (!selectedProject || !confirm(`Revoke token "${token.name}"? Pipelines using it will stop working.`)) return
+    await attempt('Revoking the token', async () => {
+      await request(`/api/admin/tokens/${encodeURIComponent(token.id)}`, { method: 'DELETE' })
+      await fetchTokens(selectedProject)
+    })
   }
 
   return (
@@ -147,7 +161,7 @@ export function AdminView() {
                   <td>{t.name}</td>
                   <td className="muted small">{new Date(t.createdAt).toLocaleDateString()}</td>
                   <td className="muted small">{t.lastUsedAt ? new Date(t.lastUsedAt).toLocaleString() : 'never'}</td>
-                  <td><button className="ghost small" onClick={() => deleteToken(t.id)} style={{ color: 'var(--bad)' }}>Revoke</button></td>
+                  <td><button className="ghost small" onClick={() => revokeToken(t)} style={{ color: 'var(--bad)' }}>Revoke</button></td>
                 </tr>
               ))}
             </tbody>

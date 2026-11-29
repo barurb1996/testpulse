@@ -3,6 +3,7 @@ import { fetchProjectDocs, deleteProjectDoc, type ProjectDoc } from '../api.js'
 
 export function DocsPanel({ project }: { project: string }) {
   const [docs, setDocs] = useState<ProjectDoc[]>([])
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!project) return
@@ -10,13 +11,19 @@ export function DocsPanel({ project }: { project: string }) {
   }, [project])
 
   async function remove(id: string) {
-    await deleteProjectDoc(project, id)
-    setDocs(prev => prev.filter(d => d.id !== id))
+    setError(null)
+    try {
+      await deleteProjectDoc(project, id)
+      setDocs(prev => prev.filter(d => d.id !== id))
+    } catch (e) {
+      setError(`Could not remove the document: ${String(e)}`)
+    }
   }
 
   return (
     <div className="panel">
       <h2>Ingested documents <span className="muted small">({docs.length})</span></h2>
+      {error && <div className="error">{error}</div>}
       {docs.length === 0 ? (
         <div className="empty" style={{ padding: 16 }}>
           <p className="muted">

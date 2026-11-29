@@ -49,7 +49,9 @@ export function GapSuggestionsPanel({
 }) {
   const groups = groupByEndpoint(suggestions)
   const hasData = groups.length > 0
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(blockedPaths.length > 0)
+  // the raw text is kept as typed: rebuilding it from the parsed list would erase a comma as soon as it is entered
+  const [blockedText, setBlockedText] = useState(blockedPaths.join(', '))
 
   function downloadMarkdown() {
     const content = formatSuggestionsAsMarkdown(projectSlug, suggestions)
@@ -96,11 +98,12 @@ export function GapSuggestionsPanel({
               type="text"
               className="project"
               style={{ width: '100%' }}
-              value={blockedPaths.join(', ')}
+              value={blockedText}
               placeholder="**/internal/**, /admin/**"
-              onChange={e => onSetBlockedPaths(
-                e.target.value.split(',').map(s => s.trim()).filter(Boolean)
-              )}
+              onChange={e => {
+                setBlockedText(e.target.value)
+                onSetBlockedPaths(e.target.value.split(',').map(s => s.trim()).filter(Boolean))
+              }}
             />
           </div>
           <button className="ghost small" onClick={onDryRun} disabled={running}>
@@ -113,7 +116,15 @@ export function GapSuggestionsPanel({
 
       {lastResult && !analyzeError && lastResult.dryRun && (
         <div className="gap-result muted small">
-          <strong>Dry run.</strong> Would analyse {lastResult.wouldAnalyse} endpoints with {lastResult.model}. Skipped by block globs: {lastResult.skippedByBlock ?? 0}.
+          <strong>Dry run.</strong> Would analyse {lastResult.wouldAnalyse} endpoints with {lastResult.model}. Unchanged: {lastResult.cached ?? 0}. Skipped by block globs: {lastResult.skippedByBlock ?? 0}. Over the per-request limit: {lastResult.skippedByLimit ?? 0}.
+          {lastResult.payloads && lastResult.payloads.length > 0 && (
+            <details style={{ marginTop: 8 }}>
+              <summary>Exactly what would be sent</summary>
+              <pre className="gap-steps" style={{ maxHeight: 400, overflow: 'auto' }}>
+                {[`SYSTEM\n${lastResult.system ?? ''}`, ...lastResult.payloads.map(p => p.message)].join('\n\n────────\n\n')}
+              </pre>
+            </details>
+          )}
         </div>
       )}
 
@@ -124,6 +135,7 @@ export function GapSuggestionsPanel({
           {' '}{lastResult.cached} cached,
           {lastResult.failed ? ` ${lastResult.failed} failed,` : ''}
           {lastResult.skippedByBlock ? ` ${lastResult.skippedByBlock} skipped by block globs.` : ''}
+          {lastResult.skippedByLimit ? ` ${lastResult.skippedByLimit} left over the per-request limit: run again to continue.` : ''}
           {lastResult.message ? ` ${lastResult.message}` : ''}
         </div>
       )}

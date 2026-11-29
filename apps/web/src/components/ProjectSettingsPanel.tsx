@@ -1,20 +1,20 @@
 import { useState } from 'react'
 import { updateProject } from '../api.js'
 
-export function ProjectSettingsPanel({ project, onSaved }: { project: string; onSaved: () => void }) {
+export function ProjectSettingsPanel({ project, hasWebhook, onSaved }: { project: string; hasWebhook: boolean; onSaved: () => void }) {
   const [open, setOpen] = useState(false)
   const [webhook, setWebhook] = useState('')
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  async function save() {
+  async function save(url: string | null) {
     setSaving(true)
     setMessage(null)
     setError(null)
     try {
-      await updateProject(project, { slackWebhookUrl: webhook || null })
-      setMessage(webhook ? 'Slack webhook saved. Regressions + criticals now ping your channel.' : 'Slack webhook removed.')
+      await updateProject(project, { slackWebhookUrl: url })
+      setMessage(url ? 'Slack webhook saved. Regressions + criticals now ping your channel.' : 'Slack webhook removed.')
       setWebhook('')
       onSaved()
     } catch (e) {
@@ -40,14 +40,20 @@ export function ProjectSettingsPanel({ project, onSaved }: { project: string; on
               className="project"
               style={{ width: '100%' }}
               value={webhook}
-              placeholder="https://hooks.slack.com/services/…  (leave blank to clear)"
+              placeholder={hasWebhook ? 'A webhook is configured. Enter a new URL to replace it.' : 'https://hooks.slack.com/services/…'}
               onChange={e => setWebhook(e.target.value)}
             />
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <button className="primary" onClick={save} disabled={saving}>
+            <button className="primary" onClick={() => save(webhook.trim())} disabled={saving || !webhook.trim()}>
               {saving ? 'Saving…' : 'Save webhook'}
             </button>
+            {hasWebhook && (
+              <button className="ghost" disabled={saving} style={{ color: 'var(--bad)' }}
+                onClick={() => { if (confirm(`Remove the Slack webhook of "${project}"?`)) save(null) }}>
+                Remove webhook
+              </button>
+            )}
             {message && <span className="muted small">{message}</span>}
             {error && <span className="error" style={{ padding: 0 }}>{error}</span>}
           </div>

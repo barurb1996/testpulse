@@ -39,6 +39,9 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [projectsError, setProjectsError] = useState<string | null>(null)
   const [project, setProject] = useState<string>('')
+  // what is typed in the header; it becomes the project on Enter or when the field is left
+  const [projectDraft, setProjectDraft] = useState('')
+  useEffect(() => { setProjectDraft(project) }, [project])
 
   const [runs, setRuns] = useState<Run[]>([])
   const [runsError, setRunsError] = useState<string | null>(null)
@@ -62,19 +65,18 @@ export function App() {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired)
   }, [])
 
-  useEffect(() => {
-    if (!authed) return
-    let cancelled = false
-    fetchProjects()
-      .then(list => {
-        if (cancelled) return
-        setProjects(list)
-        if (list.length > 0 && !project) setProject(list[0].slug)
-      })
-      .catch(e => { if (!cancelled) setProjectsError(String(e)) })
-    return () => { cancelled = true }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authed])
+  const loadProjects = useCallback(async () => {
+    try {
+      const list = await fetchProjects()
+      setProjects(list)
+      setProjectsError(null)
+      if (list.length > 0) setProject(current => current || list[0].slug)
+    } catch (e) {
+      setProjectsError(String(e))
+    }
+  }, [])
+
+  useEffect(() => { if (authed) loadProjects() }, [authed, loadProjects])
 
   const loadIgnores = useCallback(async () => {
     if (!project) return
@@ -166,9 +168,11 @@ export function App() {
         </nav>
         <input
           className="project"
-          value={project}
+          value={projectDraft}
           placeholder="project-slug"
-          onChange={e => setProject(e.target.value)}
+          onChange={e => setProjectDraft(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') setProject(projectDraft.trim()) }}
+          onBlur={() => setProject(projectDraft.trim())}
         />
         <button className="ghost" onClick={async () => { await logout(); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
       </header>
@@ -186,12 +190,13 @@ export function App() {
 
       <ProjectPicker projects={projects} selected={project} onSelect={setProject} />
 
-      {view === 'coverage' && project && <CoverageView project={project} />}
-      {view === 'flaky' && project && <FlakyView project={project} />}
+      {/* keyed by project: nothing typed, selected or loaded for one project survives into another */}
+      {view === 'coverage' && project && <CoverageView key={project} project={project} />}
+      {view === 'flaky' && project && <FlakyView key={project} project={project} />}
       {view === 'admin' && (
         <>
-          <AdminView />
-          {project && <RepoScanPanel project={project} />}
+          <AdminView onProjectsChanged={loadProjects} />
+          {project && <RepoScanPanel key={project} project={project} />}
           <MfaSetupPanel />
         </>
       )}
@@ -222,6 +227,7 @@ export function App() {
       {detailLoading && <div className="empty">Loading run details…</div>}
       {detail && (
         <RunDetail
+          key={detail.run.id}
           data={detail}
           onClose={() => setSelectedId(null)}
           onIgnore={handleIgnore}
@@ -229,9 +235,9 @@ export function App() {
       )}
 
       <IgnoresPanel ignores={ignores} onRemove={handleUnignore} />
-      {project && <ProjectSettingsPanel project={project} onSaved={loadIgnores} />}
-      {project && <BranchCompare project={project} />}
-      {project && <DigestPanel project={project} />}
+      {project && <ProjectSettingsPanel key={`settings:${project}`} project={project} hasWebhook={projects.find(p => p.slug === project)?.hasSlackWebhook ?? false} onSaved={loadProjects} />}
+      {project && <BranchCompare key={`branches:${project}`} project={project} />}
+      {project && <DigestPanel key={`digest:${project}`} project={project} />}
       </>)}
       </>)}
     </div>

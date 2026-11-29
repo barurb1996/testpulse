@@ -12,6 +12,8 @@ import { extractPlaywrightEndpoints } from './parsers/playwright-api.js'
 import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
 import { fingerprintFor } from './utils/fingerprint.js'
+import { redactSecrets } from './utils/redact.js'
+import { oneLine } from './utils/text.js'
 import {
   loadConfig,
   isFileIgnored,
@@ -22,6 +24,10 @@ import {
 import type { AnalysisResult, EndpointCoverage, Issue } from './types.js'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
+
+/** Installed dependencies, version control and build or report output: not the project's own tests. */
+const SKIPPED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'target', 'playwright-report', 'test-results'])
+const inSkippedDir = (relPath: string) => relPath.split(/[\\/]/).slice(0, -1).some(part => SKIPPED_DIRS.has(part))
 
 type Framework = 'playwright' | 'karate' | 'cucumber-ts' | 'cucumber-java' | 'selenium-java' | null
 
@@ -96,6 +102,9 @@ function enrichAndFilter(
 
     const enriched: Issue = {
       ...issue,
+      // several rules quote the offending line, so every message is redacted here, whichever rule wrote it
+      message: oneLine(redactSecrets(issue.message)),
+      ...(issue.suggestion ? { suggestion: oneLine(redactSecrets(issue.suggestion)) } : {}),
       fingerprint: fp,
       severity: applySeverityOverride(issue.rule, issue.severity, resolved.config)
     }
@@ -113,7 +122,7 @@ function enrichAndFilter(
 
 export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): Promise<AnalyzeOutcome> {
   const resolved = await loadConfig(dir)
-  const entries = await readdir(dir, { recursive: true })
+  const entries = (await readdir(dir, { recursive: true })).filter(e => !inSkippedDir(String(e)))
   const candidates: { framework: Framework; absolutePath: string; relPath: string }[] = []
 
   for (const rel of entries) {
@@ -142,10 +151,17 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
   for (const { framework, absolutePath } of candidates) {
     try {
       // Hostile or generated files (this also runs on cloned third-party repos): skip anything implausibly large.
-      if ((await stat(absolutePath)).size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [] }); continue }
+      if ((await stat(absolutePath)).size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
       const source = await readFile(absolutePath, 'utf-8')
       if (framework === 'playwright') playwrightEndpoints.push(...extractPlaywrightEndpoints(source, absolutePath))
-      const parsed = runParser(framework, source, absolutePath, karateCtx, javaIndex)
+      let parsed: Issue[] = []
+      let parseError: string | undefined
+      try {
+        parsed = runParser(framework, source, absolutePath, karateCtx, javaIndex)
+      } catch (err) {
+        // the line-based checks below still apply to a file the parser rejects
+        parseError = oneLine(err instanceof Error ? err.message : String(err))
+      }
       const credentialLines = new Set(
         parsed.filter(i => i.rule === 'karate-hardcoded-auth-token').map(i => i.line)
       )
@@ -167,9 +183,9 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         seenFingerprints
       )
       totalSuppressed += suppressedCount
-      results.push({ file: absolutePath, issues: kept, tests: countTests(framework, source) })
-    } catch {
-      results.push({ file: absolutePath, issues: [] })
+      results.push({ file: absolutePath, issues: kept, tests: countTests(framework, source), ...(parseError ? { parseError } : {}) })
+    } catch (err) {
+      results.push({ file: absolutePath, issues: [], parseError: oneLine(err instanceof Error ? err.message : String(err)) })
     }
   }
 

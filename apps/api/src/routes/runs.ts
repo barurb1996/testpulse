@@ -4,7 +4,15 @@ import { and, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { projects, runs, issues, ignores, runEndpoints, coverageTargets, scenarioRuns, gapSuggestions, projectDocs } from '../db/schema.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
-import { isAllowedWebhookUrl, postWebhook } from '../webhook.js'
+import { isAllowedWebhookUrl, postWebhook, slackText } from '../webhook.js'
+import { requireAdmin, requireAuth } from '../gate.js'
+import { isUuid } from '../ids.js'
+import { storeRun } from '../db/store-run.js'
+import { publicProject } from '../project-view.js'
+import { chunked } from '../db/chunks.js'
+import { indexTargets } from '../path-match.js'
+import { recentRunIds } from '../db/history.js'
+import { intParam, percentile } from '../stats.js'
 
 const intakeSchema = z.object({
   projectSlug: z.string().min(1),
@@ -78,25 +86,13 @@ export async function computeHealthForRun(projectId: string, thisRunId: string, 
       .from(runEndpoints)
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
       .where(and(eq(runs.projectId, projectId), lt(runs.createdAt, new Date(thisRunCreatedAt.getTime() + 1))))
-    const byVerb = new Map<string, string[]>()
-    for (const r of coveredRows) {
-      const v = r.verb.toUpperCase()
-      const arr = byVerb.get(v) ?? []
-      arr.push(r.path)
-      byVerb.set(v, arr)
-    }
-    const cov = targets.filter(t => {
-      const paths = byVerb.get(t.verb.toUpperCase()) ?? []
-      return paths.some(p => p === t.path || p.endsWith(t.path))
-    }).length
-    coveragePercent = Math.round((cov / targets.length) * 100)
+    coveragePercent = Math.round((indexTargets(targets).covered(coveredRows).size / targets.length) * 100)
   }
 
   const allScenariosUpTo = await db
     .select({ suite: scenarioRuns.suite, classname: scenarioRuns.classname, name: scenarioRuns.name, status: scenarioRuns.status })
     .from(scenarioRuns)
-    .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-    .where(and(eq(runs.projectId, projectId), lt(runs.createdAt, new Date(thisRunCreatedAt.getTime() + 1))))
+    .where(inArray(scenarioRuns.runId, recentRunIds(projectId, new Date(thisRunCreatedAt.getTime() + 1))))
   const keys = new Map<string, { passes: number; fails: number; appearances: number }>()
   for (const s of allScenariosUpTo) {
     const k = `${s.suite}::${s.classname ?? ''}::${s.name}`
@@ -195,15 +191,15 @@ async function fireSlackWebhookIfNeeded(
   if (!hasRegressions && !hasCriticals) return
 
   const headline = hasRegressions
-    ? `:warning: *${project.name}* — ${newFailures.length} new test regression${newFailures.length > 1 ? 's' : ''}`
-    : `:warning: *${project.name}* — ${run.criticalIssues} critical issue${run.criticalIssues > 1 ? 's' : ''}`
+    ? `:warning: *${slackText(project.name)}* — ${newFailures.length} new test regression${newFailures.length > 1 ? 's' : ''}`
+    : `:warning: *${slackText(project.name)}* — ${run.criticalIssues} critical issue${run.criticalIssues > 1 ? 's' : ''}`
   const meta = [
     `Score: *${run.score}/100*`,
-    run.branch ? `branch: \`${run.branch}\`` : null,
-    run.commitSha ? `commit: \`${run.commitSha.slice(0, 7)}\`` : null
+    run.branch ? `branch: \`${slackText(run.branch)}\`` : null,
+    run.commitSha ? `commit: \`${slackText(run.commitSha.slice(0, 7))}\`` : null
   ].filter(Boolean).join(' · ')
 
-  const regressionList = newFailures.slice(0, 5).map(f => `• \`${f.classname ?? f.suite}\` — ${f.name}`).join('\n')
+  const regressionList = newFailures.slice(0, 5).map(f => `• \`${slackText(f.classname ?? f.suite)}\` — ${slackText(f.name)}`).join('\n')
   const more = newFailures.length > 5 ? `\n…and ${newFailures.length - 5} more.` : ''
 
   const body = {
@@ -226,13 +222,97 @@ async function fireSlackWebhookIfNeeded(
   }
 }
 
+async function buildDigest(project: { id: string; slug: string; name: string }, days: number) {
+  const windowStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
+
+  const windowRuns = await db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
+    .orderBy(runs.createdAt)
+
+  const scores = windowRuns.map(r => r.score)
+  const scoreRange = scores.length > 0
+    ? { min: Math.min(...scores), max: Math.max(...scores), latest: scores[scores.length - 1] }
+    : null
+
+  const scenariosInWindow = windowRuns.length > 0
+    ? await db
+      .select({
+        suite: scenarioRuns.suite,
+        classname: scenarioRuns.classname,
+        name: scenarioRuns.name,
+        status: scenarioRuns.status,
+        durationMs: scenarioRuns.durationMs
+      })
+      .from(scenarioRuns)
+      .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
+      .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
+    : []
+
+  type ScenarioAgg = { suite: string; classname: string | null; name: string; passes: number; fails: number; appearances: number; samples: number[] }
+  const aggByKey = new Map<string, ScenarioAgg>()
+  for (const s of scenariosInWindow) {
+    const key = `${s.suite}::${s.classname ?? ''}::${s.name}`
+    const b = aggByKey.get(key) ?? { suite: s.suite, classname: s.classname, name: s.name, passes: 0, fails: 0, appearances: 0, samples: [] }
+    b.appearances += 1
+    if (s.status === 'pass') b.passes += 1
+    else if (s.status === 'fail' || s.status === 'error') b.fails += 1
+    if (s.durationMs !== null && s.durationMs !== undefined) b.samples.push(s.durationMs)
+    aggByKey.set(key, b)
+  }
+
+  const flakyTop = Array.from(aggByKey.values())
+    .filter(b => b.appearances >= 3 && b.passes > 0 && b.fails > 0)
+    .map(b => ({ suite: b.suite, classname: b.classname, name: b.name, passRate: Math.round((b.passes / (b.passes + b.fails)) * 100), appearances: b.appearances }))
+    .sort((a, b) => a.passRate - b.passRate)
+    .slice(0, 5)
+
+  const slowestTop = Array.from(aggByKey.values())
+    .filter(b => b.samples.length > 0)
+    .map(b => {
+      const avg = Math.round(b.samples.reduce((x, y) => x + y, 0) / b.samples.length)
+      return { suite: b.suite, classname: b.classname, name: b.name, avgMs: avg, appearances: b.appearances }
+    })
+    .sort((a, b) => b.avgMs - a.avgMs)
+    .slice(0, 5)
+
+  const gapSuggestionsInWindow = await db
+    .select({ count: sql<number>`count(*)::int`.as('count') })
+    .from(gapSuggestions)
+    .where(and(eq(gapSuggestions.projectId, project.id), gte(gapSuggestions.createdAt, windowStart)))
+  const newSuggestionCount = gapSuggestionsInWindow[0]?.count ?? 0
+
+  const totalCriticals = windowRuns.reduce((a, r) => a + r.criticalIssues, 0)
+
+  return {
+    project: { slug: project.slug, name: project.name },
+    windowDays: days,
+    windowStart: windowStart.toISOString(),
+    runsInWindow: windowRuns.length,
+    scoreRange,
+    totalCriticals,
+    flakyTop,
+    slowestTop,
+    newSuggestionCount
+  }
+}
+
+function digestDays(raw: unknown): number {
+  const n = Number(raw ?? 7)
+  return Number.isFinite(n) ? Math.max(1, Math.min(90, Math.round(n))) : 7
+}
+
 export async function runsRoutes(app: FastifyInstance) {
+  app.addHook('preHandler', requireAuth)
+
   app.get('/api/projects', async () => {
     const rows = await db
       .select({
         slug: projects.slug,
         name: projects.name,
         runCount: sql<number>`count(${runs.id})::int`.as('run_count'),
+        hasSlackWebhook: sql<boolean>`${projects.slackWebhookUrl} is not null`.as('has_slack_webhook'),
         lastRunAt: sql<string | null>`max(${runs.createdAt})`.as('last_run_at'),
         latestScore: sql<number | null>`(array_agg(${runs.score} order by ${runs.createdAt} desc))[1]`.as('latest_score'),
         latestCritical: sql<number | null>`(array_agg(${runs.criticalIssues} order by ${runs.createdAt} desc))[1]`.as('latest_critical')
@@ -266,52 +346,20 @@ export async function runsRoutes(app: FastifyInstance) {
 
     const critical = body.issues.filter(i => i.severity === 'critical').length
 
-    const [run] = await db.insert(runs).values({
-      projectId: project.id,
-      commitSha: body.commitSha,
-      branch: body.branch,
-      score: body.score,
-      totalIssues: body.issues.length,
-      criticalIssues: critical,
-      filesScanned: body.filesScanned
-    }).returning()
-
-    if (body.issues.length > 0) {
-      await db.insert(issues).values(body.issues.map(i => ({
-        runId: run.id,
-        file: i.file,
-        line: i.line,
-        rule: i.rule,
-        severity: i.severity,
-        message: i.message,
-        fingerprint: i.fingerprint,
-        scenarioName: i.scenarioName
-      })))
-    }
-
-    if (body.endpoints && body.endpoints.length > 0) {
-      await db.insert(runEndpoints).values(body.endpoints.map(e => ({
-        runId: run.id,
-        verb: e.verb,
-        path: e.path,
-        file: e.file,
-        line: e.line,
-        scenarioName: e.scenarioName
-      })))
-    }
-
-    if (body.scenarioResults && body.scenarioResults.length > 0) {
-      await db.insert(scenarioRuns).values(body.scenarioResults.map(s => ({
-        runId: run.id,
-        suite: s.suite,
-        name: s.name,
-        classname: s.classname ?? null,
-        status: s.status,
-        durationMs: s.durationMs ?? null,
-        failureMessage: s.failureMessage ?? null,
-        failureDetail: s.failureDetail ?? null
-      })))
-    }
+    const run = await storeRun({
+      run: {
+        projectId: project.id,
+        commitSha: body.commitSha,
+        branch: body.branch,
+        score: body.score,
+        totalIssues: body.issues.length,
+        criticalIssues: critical,
+        filesScanned: body.filesScanned
+      },
+      issues: body.issues,
+      endpoints: (body.endpoints ?? []).map(({ via: _via, ...e }) => e),
+      scenarios: body.scenarioResults ?? []
+    })
 
     try {
       const runCreatedAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
@@ -387,14 +435,21 @@ export async function runsRoutes(app: FastifyInstance) {
   })
 
   app.delete('/api/projects/:slug/docs/:docId', async (req, reply) => {
-    const { docId } = req.params as { docId: string }
-    await db.delete(projectDocs).where(eq(projectDocs.id, docId))
+    const { slug, docId } = req.params as { slug: string; docId: string }
+    const project = await findProjectBySlug(slug)
+    if (!project || !isUuid(docId)) { reply.code(404); return { error: 'not found' } }
+    // scoped to the project in the URL: that is the project the caller was authorized for
+    const deleted = await db.delete(projectDocs)
+      .where(and(eq(projectDocs.id, docId), eq(projectDocs.projectId, project.id)))
+      .returning({ id: projectDocs.id })
+    if (deleted.length === 0) { reply.code(404); return { error: 'not found' } }
     reply.code(200)
     return { deleted: docId }
   })
 
   app.get('/api/runs/:id/regressions', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const [run] = await db.select().from(runs).where(eq(runs.id, id))
     if (!run) { reply.code(404); return { error: 'run not found' } }
 
@@ -471,7 +526,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const limit = Number((req.query as { limit?: string })?.limit ?? 15)
+    const limit = intParam((req.query as { limit?: string })?.limit, 15, 1, 100)
 
     const rows = await db
       .select({
@@ -482,8 +537,7 @@ export async function runsRoutes(app: FastifyInstance) {
         status: scenarioRuns.status
       })
       .from(scenarioRuns)
-      .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(scenarioRuns.runId, recentRunIds(project.id)))
 
     type Agg = { suite: string; name: string; classname: string | null; samples: number[]; appearances: number; fails: number }
     const agg = new Map<string, Agg>()
@@ -502,7 +556,7 @@ export async function runsRoutes(app: FastifyInstance) {
       const sorted = [...a.samples].sort((x, y) => x - y)
       const avg = Math.round(sorted.reduce((x, y) => x + y, 0) / sorted.length)
       const max = sorted[sorted.length - 1]
-      const p95 = sorted[Math.max(0, Math.floor(sorted.length * 0.95) - 1)]
+      const p95 = percentile(sorted, 95)
       return {
         suite: a.suite,
         name: a.name,
@@ -520,6 +574,7 @@ export async function runsRoutes(app: FastifyInstance) {
   })
 
   app.patch('/api/projects/:slug', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
@@ -542,18 +597,19 @@ export async function runsRoutes(app: FastifyInstance) {
         : null
     }
 
-    if (Object.keys(updates).length === 0) return { project }
+    if (Object.keys(updates).length === 0) return { project: publicProject(project) }
 
     const [updated] = await db
       .update(projects)
       .set(updates)
       .where(eq(projects.id, project.id))
       .returning()
-    return { project: { ...updated, slackWebhookUrl: updated.slackWebhookUrl ? '<configured>' : null } }
+    return { project: publicProject(updated) }
   })
 
   app.get('/api/runs/:id/scenarios', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const rows = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, id))
     if (rows.length === 0) { reply.code(200); return { scenarios: [], counts: { pass: 0, fail: 0, skip: 0, error: 0 } } }
     const counts = { pass: 0, fail: 0, skip: 0, error: 0 }
@@ -566,7 +622,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const minRuns = Number((req.query as { minRuns?: string })?.minRuns ?? 3)
+    const minRuns = intParam((req.query as { minRuns?: string })?.minRuns, 3, 2, 1000)
 
     const rows = await db
       .select({
@@ -580,7 +636,7 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(scenarioRuns)
       .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
     type Key = string
@@ -748,104 +804,21 @@ export async function runsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const days = Math.max(1, Math.min(90, Number((req.query as { days?: string })?.days ?? 7)))
-    const windowStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
-
-    const windowRuns = await db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
-      .orderBy(runs.createdAt)
-
-    const scores = windowRuns.map(r => r.score)
-    const scoreRange = scores.length > 0
-      ? { min: Math.min(...scores), max: Math.max(...scores), latest: scores[scores.length - 1] }
-      : null
-
-    const scenariosInWindow = windowRuns.length > 0
-      ? await db
-        .select({
-          suite: scenarioRuns.suite,
-          classname: scenarioRuns.classname,
-          name: scenarioRuns.name,
-          status: scenarioRuns.status,
-          durationMs: scenarioRuns.durationMs
-        })
-        .from(scenarioRuns)
-        .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-        .where(and(eq(runs.projectId, project.id), gte(runs.createdAt, windowStart)))
-      : []
-
-    type ScenarioAgg = { suite: string; classname: string | null; name: string; passes: number; fails: number; appearances: number; samples: number[] }
-    const aggByKey = new Map<string, ScenarioAgg>()
-    for (const s of scenariosInWindow) {
-      const key = `${s.suite}::${s.classname ?? ''}::${s.name}`
-      const b = aggByKey.get(key) ?? { suite: s.suite, classname: s.classname, name: s.name, passes: 0, fails: 0, appearances: 0, samples: [] }
-      b.appearances += 1
-      if (s.status === 'pass') b.passes += 1
-      else if (s.status === 'fail' || s.status === 'error') b.fails += 1
-      if (s.durationMs !== null && s.durationMs !== undefined) b.samples.push(s.durationMs)
-      aggByKey.set(key, b)
-    }
-
-    const flakyTop = Array.from(aggByKey.values())
-      .filter(b => b.appearances >= 3 && b.passes > 0 && b.fails > 0)
-      .map(b => ({ suite: b.suite, classname: b.classname, name: b.name, passRate: Math.round((b.passes / (b.passes + b.fails)) * 100), appearances: b.appearances }))
-      .sort((a, b) => a.passRate - b.passRate)
-      .slice(0, 5)
-
-    const slowestTop = Array.from(aggByKey.values())
-      .filter(b => b.samples.length > 0)
-      .map(b => {
-        const avg = Math.round(b.samples.reduce((x, y) => x + y, 0) / b.samples.length)
-        return { suite: b.suite, classname: b.classname, name: b.name, avgMs: avg, appearances: b.appearances }
-      })
-      .sort((a, b) => b.avgMs - a.avgMs)
-      .slice(0, 5)
-
-    const gapSuggestionsInWindow = await db
-      .select({ count: sql<number>`count(*)::int`.as('count') })
-      .from(gapSuggestions)
-      .where(and(eq(gapSuggestions.projectId, project.id), gte(gapSuggestions.createdAt, windowStart)))
-    const newSuggestionCount = gapSuggestionsInWindow[0]?.count ?? 0
-
-    const totalCriticals = windowRuns.reduce((a, r) => a + r.criticalIssues, 0)
-
-    return {
-      project: { slug: project.slug, name: project.name },
-      windowDays: days,
-      windowStart: windowStart.toISOString(),
-      runsInWindow: windowRuns.length,
-      scoreRange,
-      totalCriticals,
-      flakyTop,
-      slowestTop,
-      newSuggestionCount
-    }
+    return buildDigest(project, digestDays((req.query as { days?: string })?.days))
   })
 
   app.post('/api/projects/:slug/digest/send', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
     const digestWebhookUrl = decryptIfNeeded(project.slackWebhookUrl)
     if (!digestWebhookUrl) { reply.code(400); return { error: 'project has no Slack webhook configured' } }
 
-    const days = Math.max(1, Math.min(90, Number((req.body as { days?: number })?.days ?? 7)))
-    const res = await app.inject({ method: 'GET', url: `/api/projects/${encodeURIComponent(slug)}/digest?days=${days}`, headers: { authorization: req.headers.authorization ?? '' } })
-    const digest = res.json() as {
-      project: { name: string }
-      windowDays: number
-      runsInWindow: number
-      scoreRange: { min: number; max: number; latest: number } | null
-      totalCriticals: number
-      flakyTop: Array<{ name: string; classname: string | null; passRate: number }>
-      slowestTop: Array<{ name: string; classname: string | null; avgMs: number }>
-      newSuggestionCount: number
-    }
+    const digest = await buildDigest(project, digestDays((req.body as { days?: number } | undefined)?.days))
 
     const lines: string[] = []
-    lines.push(`:chart_with_upwards_trend: *${digest.project.name}* — weekly digest (last ${digest.windowDays}d)`)
+    lines.push(`:chart_with_upwards_trend: *${slackText(digest.project.name)}* — weekly digest (last ${digest.windowDays}d)`)
     if (!digest.scoreRange) {
       lines.push(`_No runs in the window._`)
     } else {
@@ -854,14 +827,14 @@ export async function runsRoutes(app: FastifyInstance) {
     if (digest.flakyTop.length > 0) {
       lines.push('')
       lines.push(`*Top flaky:*`)
-      for (const f of digest.flakyTop) lines.push(`• ${f.name} — ${f.passRate}% pass`)
+      for (const f of digest.flakyTop) lines.push(`• ${slackText(f.name)} — ${f.passRate}% pass`)
     }
     if (digest.slowestTop.length > 0) {
       lines.push('')
       lines.push(`*Slowest:*`)
       for (const s of digest.slowestTop) {
         const dur = s.avgMs < 1000 ? `${s.avgMs}ms` : `${(s.avgMs / 1000).toFixed(1)}s`
-        lines.push(`• ${s.name} — ${dur} avg`)
+        lines.push(`• ${slackText(s.name)} — ${dur} avg`)
       }
     }
 
@@ -951,20 +924,10 @@ export async function runsRoutes(app: FastifyInstance) {
         .where(eq(coverageTargets.projectId, project.id))
     ])
 
+    const targetIndex = indexTargets(targets)
     function computeCoverage(eps: Array<{ verb: string; path: string }>): number | null {
       if (targets.length === 0) return null
-      const byVerb = new Map<string, string[]>()
-      for (const r of eps) {
-        const v = r.verb.toUpperCase()
-        const arr = byVerb.get(v) ?? []
-        arr.push(r.path)
-        byVerb.set(v, arr)
-      }
-      const cov = targets.filter(t => {
-        const paths = byVerb.get(t.verb.toUpperCase()) ?? []
-        return paths.some(p => p === t.path || p.endsWith(t.path))
-      }).length
-      return Math.round((cov / targets.length) * 100)
+      return Math.round((targetIndex.covered(eps).size / targets.length) * 100)
     }
 
     const keyOf = (s: { suite: string; classname: string | null; name: string }) =>
@@ -1008,6 +971,7 @@ export async function runsRoutes(app: FastifyInstance) {
 
   app.get('/api/runs/:id/timing-changes', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const [run] = await db.select().from(runs).where(eq(runs.id, id))
     if (!run) { reply.code(404); return { error: 'run not found' } }
 
@@ -1102,9 +1066,15 @@ export async function runsRoutes(app: FastifyInstance) {
       .where(eq(coverageTargets.projectId, project.id))
     const existingKeys = new Set(existing.map(e => `${e.verb} ${e.path}`))
 
-    const toInsert = parsed.data.targets.filter(t => !existingKeys.has(`${t.verb.toUpperCase()} ${t.path}`))
-    if (toInsert.length > 0) {
-      await db.insert(coverageTargets).values(toInsert.map(t => ({
+    // one entry per verb and path, also within this upload
+    const toInsert = parsed.data.targets.filter(t => {
+      const key = `${t.verb.toUpperCase()} ${t.path}`
+      if (existingKeys.has(key)) return false
+      existingKeys.add(key)
+      return true
+    })
+    for (const batch of chunked(toInsert)) {
+      await db.insert(coverageTargets).values(batch.map(t => ({
         projectId: project.id,
         verb: t.verb.toUpperCase(),
         path: t.path,
@@ -1131,9 +1101,7 @@ export async function runsRoutes(app: FastifyInstance) {
       .where(eq(coverageTargets.projectId, project.id))
     if (targets.length === 0) return { history: [], targetCount: 0 }
 
-    const targetKeys = targets.map(t => `${t.verb.toUpperCase()} ${t.path}`)
-    const targetMeta = new Map<string, { verb: string; path: string; domain: string | null; summary: string | null }>()
-    for (const t of targets) targetMeta.set(`${t.verb.toUpperCase()} ${t.path}`, t)
+    const targetIndex = indexTargets(targets)
 
     const endpointRows = await db
       .select({
@@ -1144,28 +1112,15 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(runEndpoints)
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
-    const byRun = new Map<string, { createdAt: string; endpointsHit: Set<string> }>()
+    const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
     for (const r of endpointRows) {
       const createdAt = r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt)
-      const bucket = byRun.get(r.runId) ?? { createdAt, endpointsHit: new Set<string>() }
-      bucket.endpointsHit.add(`${r.verb.toUpperCase()} ${r.path}`)
+      const bucket = byRun.get(r.runId) ?? { createdAt, calls: [] }
+      bucket.calls.push({ verb: r.verb, path: r.path })
       byRun.set(r.runId, bucket)
-    }
-
-    function targetsCoveredByRun(endpointsHit: Set<string>): Set<string> {
-      const covered = new Set<string>()
-      for (const tk of targetKeys) {
-        const [verb, path] = [tk.split(' ', 2)[0], tk.slice(tk.indexOf(' ') + 1)]
-        for (const hit of endpointsHit) {
-          if (!hit.startsWith(verb + ' ')) continue
-          const p = hit.slice(verb.length + 1)
-          if (p === path || p.endsWith(path)) { covered.add(tk); break }
-        }
-      }
-      return covered
     }
 
     const sortedRuns = Array.from(byRun.entries())
@@ -1181,19 +1136,18 @@ export async function runsRoutes(app: FastifyInstance) {
       lost: Array<{ verb: string; path: string; domain: string | null; summary: string | null }>
     }> = []
 
-    let prevCovered = new Set<string>()
+    let prevCovered = new Set<typeof targets[number]>()
     for (const r of sortedRuns) {
-      if (r.endpointsHit.size === 0) continue
-      const covered = targetsCoveredByRun(r.endpointsHit)
-      const gainedKeys = [...covered].filter(k => !prevCovered.has(k))
-      const lostKeys = [...prevCovered].filter(k => !covered.has(k))
+      const covered = targetIndex.covered(r.calls)
+      const gained = [...covered].filter(t => !prevCovered.has(t))
+      const lost = [...prevCovered].filter(t => !covered.has(t))
       history.push({
         runId: r.runId,
         createdAt: r.createdAt,
         totalCovered: covered.size,
         totalTargets: targets.length,
-        gained: gainedKeys.map(k => targetMeta.get(k)!).filter(Boolean),
-        lost: lostKeys.map(k => targetMeta.get(k)!).filter(Boolean)
+        gained,
+        lost
       })
       prevCovered = covered
     }
@@ -1222,27 +1176,20 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(runEndpoints)
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
-    const byRun = new Map<string, { createdAt: string; endpoints: Set<string> }>()
+    const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
     for (const r of endpointRows) {
       const createdAt = r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt)
-      const bucket = byRun.get(r.runId) ?? { createdAt, endpoints: new Set<string>() }
-      bucket.endpoints.add(`${r.verb.toUpperCase()} ${r.path}`)
+      const bucket = byRun.get(r.runId) ?? { createdAt, calls: [] }
+      bucket.calls.push({ verb: r.verb, path: r.path })
       byRun.set(r.runId, bucket)
     }
 
-    const trend = Array.from(byRun.entries()).map(([runId, { createdAt, endpoints }]) => {
-      let coveredCount = 0
-      for (const t of targets) {
-        const verb = t.verb.toUpperCase()
-        for (const key of endpoints) {
-          if (!key.startsWith(verb + ' ')) continue
-          const p = key.slice(verb.length + 1)
-          if (p === t.path || p.endsWith(t.path)) { coveredCount++; break }
-        }
-      }
+    const targetIndex = indexTargets(targets)
+    const trend = Array.from(byRun.entries()).map(([runId, { createdAt, calls }]) => {
+      const coveredCount = targetIndex.covered(calls).size
       return {
         runId,
         createdAt,
@@ -1275,20 +1222,9 @@ export async function runsRoutes(app: FastifyInstance) {
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
       .where(eq(runs.projectId, project.id))
 
-    const coveredByVerb = new Map<string, string[]>()
-    for (const r of coveredRows) {
-      const v = r.verb.toUpperCase()
-      const bucket = coveredByVerb.get(v) ?? []
-      bucket.push(r.path)
-      coveredByVerb.set(v, bucket)
-    }
-
-    function targetIsCovered(t: { verb: string; path: string }): boolean {
-      const verb = t.verb.toUpperCase()
-      const paths = coveredByVerb.get(verb) ?? []
-      if (paths.includes(t.path)) return true
-      return paths.some(p => p === t.path || p.endsWith(t.path))
-    }
+    const targetIndex = indexTargets(targets)
+    const hit = targetIndex.covered(coveredRows)
+    const targetIsCovered = (t: typeof targets[number]) => hit.has(t)
 
     const covered = targets.filter(targetIsCovered)
     const uncovered = targets.filter(t => !targetIsCovered(t))
@@ -1302,12 +1238,7 @@ export async function runsRoutes(app: FastifyInstance) {
       byDomain.set(d, bucket)
     }
 
-    const orphanHits = coveredRows.filter(r => {
-      return !targets.some(t =>
-        t.verb.toUpperCase() === r.verb.toUpperCase() &&
-        (t.path === r.path || r.path.endsWith(t.path))
-      )
-    })
+    const orphanHits = coveredRows.filter(r => targetIndex.match(r).length === 0)
 
     return {
       stats: {
@@ -1326,6 +1257,7 @@ export async function runsRoutes(app: FastifyInstance) {
 
   app.get('/api/runs/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
+    if (!isUuid(id)) { reply.code(404); return { error: 'run not found' } }
     const [run] = await db
       .select({
         id: runs.id,
@@ -1380,11 +1312,13 @@ export async function runsRoutes(app: FastifyInstance) {
     return { run, issues: enriched }
   })
 
-  app.get('/api/runs', async (req) => {
-    const query = z.object({
+  app.get('/api/runs', async (req, reply) => {
+    const parsed = z.object({
       project: z.string().optional(),
       limit: z.coerce.number().int().min(1).max(100).default(20)
-    }).parse(req.query)
+    }).safeParse(req.query)
+    if (!parsed.success) { reply.code(400); return { error: 'invalid query' } }
+    const query = parsed.data
 
     const where = query.project
       ? and(eq(projects.slug, query.project))

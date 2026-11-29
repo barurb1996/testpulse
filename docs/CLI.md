@@ -15,6 +15,9 @@
 | `--output <file>` | Write sarif/json to a file |
 | `--changed-since <ref>` | Only report files changed vs a git ref (CI: `fetch-depth: 0`) |
 
+`node_modules`, `dist`, `build`, `target` and Playwright report directories are not analysed. A file that cannot be parsed is listed under
+"Could not be analysed" and does not count as clean; it does not change the exit code.
+
 ## Subcommands
 
 ```bash
@@ -53,7 +56,7 @@ npx testpulse judge-eval labels.json ./e2e     # agreement with your own human s
 
 Reviews each test against the behaviour its name promises (score 1-5, missing cases, a suggested test for weak ones),
 using the static findings and locally imported modules as context. Test code is sent to the Anthropic API **only when you run `judge`**,
-with credentials redacted first. Results are cached by content hash in `.testpulse/cache/` (git-ignored), model via `TESTPULSE_JUDGE_MODEL`.
+with credentials redacted first. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`), model via `TESTPULSE_JUDGE_MODEL`.
 `judge-eval` measures exact / within-1 agreement against a labelled set; `packages/cli/test/corpus/ai-slop/labels.seed.json` is a small seed, not a validated benchmark.
 
 ### Testing AI apps and MCP servers

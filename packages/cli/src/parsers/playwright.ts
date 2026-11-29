@@ -20,12 +20,13 @@ import { vacuousLoopAssertion } from '../rules/vacuous-loop-assertion.js'
 import { copyPasteVariant } from '../rules/copy-paste-variant.js'
 import { extractTestCases } from './playwright-model.js'
 import { extractPlaywrightEndpoints } from './playwright-api.js'
+import { isJsxFile } from './jsx.js'
 
 export function parsePlaywright(source: string, filePath: string): Issue[] {
   const ast = parse(source, {
     loc: true,
     range: true,
-    jsx: false,
+    jsx: isJsxFile(filePath),
   })
 
   const issues: Issue[] = []

@@ -4,6 +4,7 @@
 // All inputs arrive through TP_* environment variables (never interpolated into a shell), so a branch name or path
 // cannot run commands. Dependencies are injectable so the logic is unit-tested without a runner (action/run.test.mjs).
 import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,6 +12,27 @@ import { fileURLToPath } from 'node:url'
 
 const MARKER = '<!-- testpulse-report -->'
 const bool = (v, d) => (v === undefined || v === '' ? d : String(v).toLowerCase() === 'true')
+
+/** GitHub rejects longer comment bodies. */
+const MAX_OUTPUT_CHARS = 60_000
+const SECRET_ENV = ['GITHUB_TOKEN', 'GH_TOKEN', 'TP_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+const withoutSecrets = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !SECRET_ENV.includes(k)))
+
+/** Analyzer output quotes the code under test, so the runner must not interpret `::commands` found in it. */
+function printUntrusted(out, text) {
+  const resume = randomUUID()
+  out(`::stop-commands::${resume}`)
+  out(text)
+  out(`::${resume}::`)
+}
+
+/** A code block that nothing inside it can close: its fence is longer than any run of backticks in the text. */
+function codeBlock(text) {
+  const clipped = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n… output truncated` : text
+  const longest = Math.max(0, ...(clipped.match(/`+/g) ?? []).map(m => m.length))
+  const fence = '`'.repeat(Math.max(3, longest + 1))
+  return [fence, clipped, fence]
+}
 
 export function parseInputs(env) {
   const i = {
@@ -51,18 +73,18 @@ export async function main(env = process.env, deps = {}) {
   let inp
   try { inp = parseInputs(env) } catch (e) { fail(e.message); return state }
 
-  const install = run('npm', ['install', '--prefix', tmp, '--no-audit', '--no-fund', '--loglevel=error', `testpulse@${inp.version}`])
+  // no install scripts and no tokens: nothing in the dependency tree needs either
+  const install = run('npm', ['install', '--prefix', tmp, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', `testpulse@${inp.version}`], { env: withoutSecrets(process.env) })
   if (install.code !== 0) { fail(`could not install testpulse@${inp.version}: ${install.stderr.trim().split('\n').slice(-3).join(' ')}`); return state }
   const cli = path.join(tmp, 'node_modules', 'testpulse', 'dist', 'index.js')
   const node = process.execPath
 
   const common = [inp.path, ...(inp.changedSince ? ['--changed-since', inp.changedSince] : []), ...(inp.junit ? ['--junit', inp.junit] : [])]
   const pushArgs = inp.apiUrl ? ['--push', inp.apiUrl, '--project', inp.project] : []
-  const cliEnv = { ...process.env, ...(env.TP_TOKEN ? { TESTPULSE_TOKEN: env.TP_TOKEN } : {}) }
+  const cliEnv = { ...withoutSecrets(process.env), ...(env.TP_TOKEN ? { TESTPULSE_TOKEN: env.TP_TOKEN } : {}) }
 
   const text = run(node, [cli, ...common, ...pushArgs, '--no-exit'], { env: cliEnv })
-  out(text.stdout)
-  if (text.stderr) out(text.stderr)
+  printUntrusted(out, text.stderr ? `${text.stdout}\n${text.stderr}` : text.stdout)
   if (text.code !== 0) { fail(`testpulse exited with ${text.code}`); return state }
 
   const jsonFile = path.join(tmp, 'result.json')
@@ -83,7 +105,7 @@ export async function main(env = process.env, deps = {}) {
   const summary = [
     `## Testpulse: quality score ${score}/100`, '',
     `**${critical}** critical issue(s), **${total}** issue(s) in total`, '',
-    '<details><summary>Full output</summary>', '', '```', text.stdout.trim(), '```', '', '</details>', ''
+    '<details><summary>Full output</summary>', '', ...codeBlock(text.stdout.trim()), '', '</details>', ''
   ].join('\n')
   if (env.GITHUB_STEP_SUMMARY) write(env.GITHUB_STEP_SUMMARY, summary)
   if (env.GITHUB_OUTPUT) write(env.GITHUB_OUTPUT, Object.entries(state.outputs).map(([k, v]) => `${k}=${v}\n`).join(''))
@@ -105,7 +127,8 @@ async function upsertComment({ fetchFn, repo, pr, token, body, out }) {
   const headers = { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'testpulse-action' }
   const list = await fetchFn(`${api}/${pr}/comments?per_page=100`, { headers })
   if (!list.ok) { out(`::warning::could not read PR comments (${list.status}); the token may be read-only on forks`); return }
-  const existing = (await list.json()).find(c => typeof c.body === 'string' && c.body.startsWith(MARKER))
+  // only a bot's comment is ours: anyone can write the marker into their own comment
+  const existing = (await list.json()).find(c => c.user?.type === 'Bot' && typeof c.body === 'string' && c.body.startsWith(MARKER))
   const res = existing
     ? await fetchFn(`${api}/comments/${existing.id}`, { method: 'PATCH', headers, body: JSON.stringify({ body }) })
     : await fetchFn(`${api}/${pr}/comments`, { method: 'POST', headers, body: JSON.stringify({ body }) })

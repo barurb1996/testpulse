@@ -93,7 +93,7 @@ test('PR comment is created once and then updated in place; read-only tokens onl
   assert.deepEqual(calls.map(c => c.method), ['GET', 'POST'])
   assert.match(calls[1].body, /testpulse-report/)
   calls.length = 0; f = fakes()
-  await main(env, { ...f.deps, fetch: mk([{ id: 99, body: '<!-- testpulse-report -->\nold' }]) })
+  await main(env, { ...f.deps, fetch: mk([{ id: 98, user: { type: 'User' }, body: '<!-- testpulse-report -->\nsomeone else' }, { id: 99, user: { type: 'Bot' }, body: '<!-- testpulse-report -->\nold' }]) })
   assert.deepEqual(calls.map(c => `${c.method} ${c.url.split('/').slice(-2).join('/')}`), ['GET 7/comments?per_page=100', 'PATCH comments/99'])
   calls.length = 0; f = fakes()
   const forked = await main(env, { ...f.deps, fetch: async () => ({ ok: false, status: 403, json: async () => ({}) }) })
@@ -104,4 +104,29 @@ test('PR comment is created once and then updated in place; read-only tokens onl
   assert.equal(calls.length, 0)
   await main({ ...env, GITHUB_EVENT_NAME: 'push' }, { ...fakes().deps, fetch: mk([]) })
   assert.equal(calls.length, 0, 'no comment outside pull requests')
+})
+
+test('hostile analyzer output cannot issue workflow commands or escape the comment code block', async () => {
+  const hostile = 'x\n::error file=README.md::injected\n````\n@someone\n'
+  const f = fakes()
+  const run = (cmd, args) => (cmd !== 'npm' && !args.includes('--output') ? { code: 0, stdout: hostile, stderr: '' } : f.deps.run(cmd, args))
+  await main({ GITHUB_STEP_SUMMARY: '/sum' }, { ...f.deps, run })
+  const stop = f.lines.findIndex(l => l.startsWith('::stop-commands::'))
+  const resume = f.lines.indexOf(`::${f.lines[stop].split('::')[2]}::`)
+  const injected = f.lines.findIndex(l => l.includes('injected'))
+  assert.ok(stop >= 0 && stop < injected && injected < resume, f.lines.join('\n'))
+  assert.match(f.files.get('/sum'), /\n`````\nx\n[\s\S]*@someone\n`````\n/)
+})
+
+test('npm install runs without scripts, and neither it nor the CLI sees the repository token', async () => {
+  const f = fakes()
+  const seen = []
+  process.env.GITHUB_TOKEN = 'ghs-test'
+  try {
+    await main({ TP_TOKEN: 'push-token' }, { ...f.deps, run: (cmd, args, opts) => { seen.push({ cmd, args, env: opts.env }); return f.deps.run(cmd, args) } })
+  } finally { delete process.env.GITHUB_TOKEN }
+  assert.ok(seen[0].args.includes('--ignore-scripts'))
+  for (const c of seen) assert.equal(c.env.GITHUB_TOKEN, undefined)
+  assert.equal(seen[0].env.TESTPULSE_TOKEN, undefined)
+  assert.equal(seen[1].env.TESTPULSE_TOKEN, 'push-token')
 })

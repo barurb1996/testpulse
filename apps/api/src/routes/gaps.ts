@@ -1,11 +1,20 @@
 import { createHash } from 'crypto'
 import type { FastifyInstance } from 'fastify'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import Anthropic from '@anthropic-ai/sdk'
+import { z } from 'zod'
 import { db } from '../db/index.js'
 import { projects, coverageTargets, runs, runEndpoints, gapSuggestions, projectDocs } from '../db/schema.js'
+import { requireAdmin, requireAuth } from '../gate.js'
+import { loadCli } from '../cli-modules.js'
+import { indexTargets } from '../path-match.js'
+import { maxEndpointsPerRequest, planGapAnalysis, type PreviousAnalysis } from '../gap-plan.js'
+import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH, MAX_TOTAL_GLOB_LENGTH } from '../glob.js'
 
 const MODEL = 'claude-haiku-4-5-20251001'
+/** Routes that spend LLM credit get a tighter rate limit than the rest of the API. */
+const LLM_ROUTE = { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } }
+const analysing = new Set<string>()
 
 const SYSTEM_PROMPT = `You are a senior QA engineer auditing API test coverage for a production backend.
 Your job: given an endpoint that has little or no test coverage, identify the specific test scenarios that SHOULD exist but are missing.
@@ -68,18 +77,13 @@ interface EndpointCtx {
   docContext?: string
 }
 
-function globToRegex(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '__DS__')
-    .replace(/\*/g, '[^/]*')
-    .replace(/__DS__/g, '.*')
-  return new RegExp(`^${escaped}$`)
-}
-
-function pathMatchesAny(path: string, globs: RegExp[]): boolean {
-  return globs.some(g => g.test(path))
-}
+const gapAnalyzeSchema = z.object({
+  forceRefresh: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
+  blockedPaths: z.array(z.string().max(MAX_GLOB_LENGTH)).max(MAX_GLOBS)
+    .refine(globs => globs.join('').length <= MAX_TOTAL_GLOB_LENGTH, 'blockedPaths are too long in total')
+    .optional()
+})
 
 interface Suggestion {
   title: string
@@ -95,12 +99,13 @@ function endpointHash(ctx: EndpointCtx): string {
     ctx.summary ?? '',
     ctx.operationId ?? '',
     ctx.domain ?? '',
-    ...ctx.existingScenarios.sort()
+    ...[...ctx.existingScenarios].sort()
   ].join('||')
   return createHash('sha256').update(key).digest('hex').slice(0, 16)
 }
 
-async function analyseEndpoint(client: Anthropic, ctx: EndpointCtx): Promise<Suggestion[]> {
+/** Exactly what is sent to the model for one endpoint; the dry run returns this same text. */
+function buildUserMessage(ctx: EndpointCtx): string {
   const existingBlock = ctx.existingScenarios.length === 0
     ? 'No tests have been found touching this endpoint.'
     : `Existing scenarios that touch this endpoint:\n${ctx.existingScenarios.map(s => `- ${s}`).join('\n')}`
@@ -109,20 +114,22 @@ async function analyseEndpoint(client: Anthropic, ctx: EndpointCtx): Promise<Sug
     ? `\nRELATED DOCUMENTATION (from ingested business docs):\n${ctx.docContext}\n`
     : ''
 
-  const userMessage = `ENDPOINT
+  return `ENDPOINT
 ${ctx.verb} ${ctx.path}
 ${ctx.summary ? `Summary: ${ctx.summary}\n` : ''}${ctx.operationId ? `Operation id: ${ctx.operationId}\n` : ''}${ctx.domain ? `Domain: ${ctx.domain}\n` : ''}
 ${existingBlock}
 ${docBlock}
 List the missing tests via the suggest_missing_tests tool.`
+}
 
+async function analyseEndpoint(client: Anthropic, message: string): Promise<Suggestion[]> {
   const res = await client.messages.create({
     model: MODEL,
     max_tokens: 2048,
     system: SYSTEM_PROMPT,
     tools: [SUGGEST_TOOL],
     tool_choice: { type: 'tool', name: 'suggest_missing_tests' },
-    messages: [{ role: 'user', content: userMessage }]
+    messages: [{ role: 'user', content: message }]
   })
 
   for (const block of res.content) {
@@ -176,7 +183,9 @@ const CODEBASE_TOOL = {
 }
 
 export async function gapsRoutes(app: FastifyInstance) {
-  app.post('/api/projects/:slug/codebase-scan', { bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
+  app.addHook('preHandler', requireAuth)
+
+  app.post('/api/projects/:slug/codebase-scan', { ...LLM_ROUTE, bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
     const { slug } = req.params as { slug: string }
     const body = (req.body ?? {}) as { codebaseSummary?: string; fileCount?: number }
     if (!body.codebaseSummary) { reply.code(400); return { error: 'codebaseSummary required' } }
@@ -191,6 +200,11 @@ export async function gapsRoutes(app: FastifyInstance) {
       return created
     })
 
+    // redacted here as well as in the CLI: older clients and hand-written requests send raw source
+    const { redactSecrets } = await loadCli()
+    // cut generously before redacting (bounded work on a large body), then to the prompt size
+    const source = redactSecrets(String(body.codebaseSummary).slice(0, 200_000)).slice(0, 120_000)
+
     const client = new Anthropic({ apiKey })
     const res = await client.messages.create({
       model: MODEL,
@@ -198,7 +212,7 @@ export async function gapsRoutes(app: FastifyInstance) {
       system: `You are analysing application source code to extract API endpoints and business rules. Extract ALL HTTP endpoints (verb, path, handler name, description, domain). Also extract business rules and validation constraints visible in the code. Return via the extract_codebase_knowledge tool.`,
       tools: [CODEBASE_TOOL],
       tool_choice: { type: 'tool', name: 'extract_codebase_knowledge' },
-      messages: [{ role: 'user', content: `Here is the application source code (${body.fileCount ?? '?'} files):\n\n${body.codebaseSummary.slice(0, 120_000)}\n\nExtract all endpoints and business rules.` }]
+      messages: [{ role: 'user', content: `Here is the application source code (${body.fileCount ?? '?'} files):\n\n${source}\n\nExtract all endpoints and business rules.` }]
     })
 
     let endpoints: Array<{ verb: string; path: string; operationId?: string; summary?: string; domain?: string }> = []
@@ -297,15 +311,14 @@ export async function gapsRoutes(app: FastifyInstance) {
     return { suggestions: rows }
   })
 
-  app.post('/api/projects/:slug/gap-analyze', async (req, reply) => {
+  app.post('/api/projects/:slug/gap-analyze', LLM_ROUTE, async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const body = (req.body ?? {}) as {
-      forceRefresh?: boolean
-      dryRun?: boolean
-      blockedPaths?: string[]
-    }
-    const { forceRefresh, dryRun } = body
-    const blockedGlobs = (body.blockedPaths ?? []).map(globToRegex)
+    const body = gapAnalyzeSchema.safeParse(req.body ?? {})
+    if (!body.success) { reply.code(400); return { error: 'invalid payload', details: body.error.flatten() } }
+    const { forceRefresh, dryRun } = body.data
+    const isBlocked = compileGlobs(body.data.blockedPaths ?? [])
+    // re-analysing everything re-spends the whole budget, so a CI token cannot ask for it
+    if (forceRefresh && !dryRun && !requireAdmin(req, reply)) return
 
     const apiKey = process.env.ANTHROPIC_API_KEY
     if (!apiKey && !dryRun) {
@@ -335,23 +348,15 @@ export async function gapsRoutes(app: FastifyInstance) {
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
       .where(eq(runs.projectId, project.id))
 
-    const scenariosByKey = new Map<string, Set<string>>()
+    const targetIndex = indexTargets(targets)
+    const scenariosByTarget = new Map<string, Set<string>>()
     for (const r of coveredRows) {
-      const key = `${r.verb.toUpperCase()} ${r.path}`
-      const bucket = scenariosByKey.get(key) ?? new Set<string>()
-      if (r.scenarioName) bucket.add(r.scenarioName)
-      scenariosByKey.set(key, bucket)
-    }
-
-    function matchedScenarios(t: { verb: string; path: string }): string[] {
-      const verb = t.verb.toUpperCase()
-      const out = new Set<string>()
-      for (const [key, names] of scenariosByKey) {
-        const [v, p] = key.split(' ', 2)
-        if (v !== verb) continue
-        if (p === t.path || p.endsWith(t.path)) for (const n of names) out.add(n)
+      if (!r.scenarioName) continue
+      for (const t of targetIndex.match(r)) {
+        const names = scenariosByTarget.get(t.id) ?? new Set<string>()
+        names.add(r.scenarioName)
+        scenariosByTarget.set(t.id, names)
       }
-      return Array.from(out).slice(0, 8)
     }
 
     const docs = await db
@@ -404,92 +409,95 @@ export async function gapsRoutes(app: FastifyInstance) {
       summary: t.summary,
       operationId: t.operationId,
       domain: t.domain,
-      existingScenarios: matchedScenarios(t),
+      existingScenarios: Array.from(scenariosByTarget.get(t.id) ?? []).sort().slice(0, 8),
       docContext: findRelevantDocContext(t)
     }))
 
-    const ctxs = blockedGlobs.length > 0
-      ? allCtxs.filter(c => !pathMatchesAny(c.path, blockedGlobs))
-      : allCtxs
+    const ctxs = allCtxs.filter(c => !isBlocked(c.path))
     const skippedByBlock = allCtxs.length - ctxs.length
+
+    const existingSuggestions = await db
+      .select({ targetId: gapSuggestions.targetId, endpointHash: gapSuggestions.endpointHash, createdAt: gapSuggestions.createdAt })
+      .from(gapSuggestions)
+      .where(eq(gapSuggestions.projectId, project.id))
+
+    const previous = new Map<string, PreviousAnalysis>()
+    for (const s of existingSuggestions) {
+      const entry = previous.get(s.targetId) ?? { hashes: new Set<string>(), analysedAt: 0 }
+      entry.hashes.add(s.endpointHash)
+      entry.analysedAt = Math.max(entry.analysedAt, s.createdAt.getTime())
+      previous.set(s.targetId, entry)
+    }
+
+    const plan = planGapAnalysis(ctxs.map(c => ({ ...c, hash: endpointHash(c) })), previous, {
+      force: forceRefresh ?? false,
+      limit: maxEndpointsPerRequest(process.env.GAP_ANALYZE_MAX_ENDPOINTS)
+    })
+
+    // stored documents may predate client-side redaction, so the prompt is redacted before it is shown or sent
+    const { redactSecrets } = await loadCli()
+    const promptFor = (c: EndpointCtx) => redactSecrets(buildUserMessage(c))
 
     if (dryRun) {
       return {
         dryRun: true,
-        wouldAnalyse: ctxs.length,
+        wouldAnalyse: plan.selected.length,
+        cached: plan.cached,
         skippedByBlock,
+        skippedByLimit: plan.skippedByLimit,
         model: MODEL,
-        payloads: ctxs.map(c => ({
-          verb: c.verb,
-          path: c.path,
-          summary: c.summary,
-          operationId: c.operationId,
-          domain: c.domain,
-          existingScenarios: c.existingScenarios
-        }))
+        system: SYSTEM_PROMPT,
+        payloads: plan.selected.map(c => ({ verb: c.verb, path: c.path, message: promptFor(c) }))
       }
     }
 
+    if (analysing.has(project.id)) { reply.code(429); return { error: 'a gap analysis for this project is already running' } }
+    analysing.add(project.id)
+
     const client = new Anthropic({ apiKey: apiKey! })
-
-    const existingSuggestions = await db
-      .select({ targetId: gapSuggestions.targetId, endpointHash: gapSuggestions.endpointHash })
-      .from(gapSuggestions)
-      .where(and(eq(gapSuggestions.projectId, project.id), inArray(gapSuggestions.targetId, ctxs.map(c => c.targetId))))
-
-    const existingByTarget = new Map<string, Set<string>>()
-    for (const s of existingSuggestions) {
-      const bucket = existingByTarget.get(s.targetId) ?? new Set<string>()
-      bucket.add(s.endpointHash)
-      existingByTarget.set(s.targetId, bucket)
-    }
-
     let generated = 0
-    let cached = 0
     let failed = 0
     const errors: string[] = []
 
-    for (const ctx of ctxs) {
-      const hash = endpointHash(ctx)
-      const existing = existingByTarget.get(ctx.targetId)
-      if (!forceRefresh && existing && existing.has(hash)) {
-        cached++
-        continue
+    try {
+      for (const ctx of plan.selected) {
+        try {
+          const suggestions = await analyseEndpoint(client, promptFor(ctx))
+          if (suggestions.length === 0) continue
+
+          // old suggestions are replaced only once new ones exist, so a failed call loses nothing
+          await db.transaction(async (tx) => {
+            await tx.delete(gapSuggestions)
+              .where(and(eq(gapSuggestions.projectId, project.id), eq(gapSuggestions.targetId, ctx.targetId)))
+            await tx.insert(gapSuggestions).values(suggestions.map(s => ({
+              projectId: project.id,
+              targetId: ctx.targetId,
+              title: s.title,
+              rationale: s.rationale,
+              severity: s.severity,
+              steps: s.steps,
+              endpointHash: ctx.hash,
+              model: MODEL
+            })))
+          })
+
+          generated += suggestions.length
+        } catch (err) {
+          failed++
+          errors.push(`${ctx.verb} ${ctx.path}: ${err instanceof Error ? err.message : String(err)}`)
+        }
       }
-
-      if (forceRefresh) {
-        await db.delete(gapSuggestions)
-          .where(and(eq(gapSuggestions.projectId, project.id), eq(gapSuggestions.targetId, ctx.targetId)))
-      }
-
-      try {
-        const suggestions = await analyseEndpoint(client, ctx)
-        if (suggestions.length === 0) continue
-
-        await db.insert(gapSuggestions).values(suggestions.map(s => ({
-          projectId: project.id,
-          targetId: ctx.targetId,
-          title: s.title,
-          rationale: s.rationale,
-          severity: s.severity,
-          steps: s.steps,
-          endpointHash: hash,
-          model: MODEL
-        })))
-
-        generated += suggestions.length
-      } catch (err) {
-        failed++
-        errors.push(`${ctx.verb} ${ctx.path}: ${err instanceof Error ? err.message : String(err)}`)
-      }
+    } finally {
+      analysing.delete(project.id)
     }
 
     return {
-      analysed: ctxs.length,
+      analysed: plan.selected.length,
       generated,
-      cached,
+      cached: plan.cached,
       failed,
       skippedByBlock,
+      skippedByLimit: plan.skippedByLimit,
       errors: errors.slice(0, 10),
       total: ctxs.length
     }

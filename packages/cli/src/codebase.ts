@@ -1,5 +1,6 @@
 import { readFile, readdir, stat } from 'fs/promises'
 import path from 'path'
+import { redactSecrets } from './utils/redact.js'
 
 export interface CodebaseFile {
   relativePath: string
@@ -167,7 +168,8 @@ export async function scanCodebase(rootDir: string): Promise<CodebaseFile[]> {
       absolutePath: filePath,
       layer,
       language: detectLanguage(filePath),
-      content,
+      // this content is uploaded and may reach an LLM: credentials never leave this function
+      content: redactSecrets(content),
       lineCount
     })
   }

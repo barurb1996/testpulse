@@ -16,6 +16,7 @@ import { GapSuggestionsPanel } from './GapSuggestionsPanel.js'
 import { CoverageTrendChart } from './CoverageTrendChart.js'
 import { CoverageHistory } from './CoverageHistory.js'
 import { DocsPanel } from './DocsPanel.js'
+import { useBlockedPaths } from './use-blocked-paths.js'
 
 function percentTone(p: number): 'good' | 'warn' | 'bad' {
   if (p >= 80) return 'good'
@@ -32,7 +33,7 @@ export function CoverageView({ project }: { project: string }) {
   const [analysisRunning, setAnalysisRunning] = useState(false)
   const [analysisError, setAnalysisError] = useState<string | null>(null)
   const [lastResult, setLastResult] = useState<GapAnalyzeResult | null>(null)
-  const [blockedPaths, setBlockedPaths] = useState<string[]>([])
+  const [blockedPaths, setBlockedPaths] = useBlockedPaths(project)
   const [trend, setTrend] = useState<CoverageTrendPoint[]>([])
   const [history, setHistory] = useState<CoverageHistoryEntry[]>([])
 

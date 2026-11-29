@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import path from 'path'
 import { execFileSync } from 'child_process'
-import { writeFileSync } from 'fs'
+import { realpathSync, writeFileSync } from 'fs'
 import { readFile } from 'fs/promises'
 import { scanAiAppCoverage } from './security/ai-app-coverage.js'
 import { analyseTools, listToolsHttp, listToolsStdio } from './mcp/audit.js'
-import { judgeFile, type JudgedFile } from './judge/index.js'
+import { judgeFile, type JudgedFile, defaultCacheDir } from './judge/index.js'
 import { toSarif, toJson } from './reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from './security/coverage.js'
 import { analyzeDirectory as analyzeForCoverage } from './analyzer.js'
@@ -16,6 +16,7 @@ import { parseOpenApiFile } from './openapi.js'
 import { loadJunitResults } from './junit.js'
 import { findDocFiles, parseDocFile } from './docs.js'
 import { scanCodebase, summarizeForPrompt } from './codebase.js'
+import { oneLine } from './utils/text.js'
 
 const USAGE = `Usage: testpulse <path> [options]          analyse a directory
        testpulse ingest-openapi <file> [options]  upload an OpenAPI spec as coverage targets
@@ -96,15 +97,23 @@ function reportRoot(dir: string): string {
   }
 }
 
-function changedFileSet(ref: string, dir: string): Set<string> {
-  if (!/^[A-Za-z0-9_./~^@-]+$/.test(ref)) {
+/** The path with symlinks resolved, so the same file compares equal however it was reached. */
+function canonical(file: string): string {
+  try { return realpathSync.native(file) } catch { return path.resolve(file) }
+}
+
+/** A test for "is this analysed file among those changed since `ref`". */
+function changedSinceFilter(ref: string, dir: string): (file: string) => boolean {
+  if (!/^(?!-)[A-Za-z0-9_./~^@-]+$/.test(ref)) {
     console.error('--changed-since: invalid git ref')
     process.exit(2)
   }
   try {
     const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf-8' }).trim()
-    const diff = execFileSync('git', ['diff', '--name-only', '--diff-filter=ACMR', `${ref}...HEAD`], { cwd: top, encoding: 'utf-8' })
-    return new Set(diff.split('\n').filter(Boolean).map(f => path.resolve(top, f)))
+    // -z: otherwise git quotes and escapes non-ASCII file names, which then match nothing
+    const diff = execFileSync('git', ['diff', '--name-only', '-z', '--diff-filter=ACMR', `${ref}...HEAD`], { cwd: top, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 })
+    const changed = new Set(diff.split('\0').filter(Boolean).map(f => canonical(path.resolve(top, f))))
+    return file => changed.has(canonical(file))
   } catch (err) {
     console.error(`--changed-since failed (is "${ref}" fetched? CI needs fetch-depth: 0): ${err instanceof Error ? err.message.split('\n')[0] : err}`)
     process.exit(2)
@@ -152,7 +161,7 @@ async function runSecurityCoverage(args: string[]): Promise<void> {
       console.log('Gaps (highest risk first):')
       for (const g of report.gaps) {
         const icon = g.severity === 'critical' ? '✗' : g.severity === 'warning' ? '⚠' : 'ℹ'
-        console.log(`  ${icon} [${g.check}] ${g.detail}`)
+        console.log(`  ${icon} [${g.check}] ${oneLine(g.detail)}`)
       }
       console.log()
     }
@@ -164,7 +173,8 @@ async function runSecurityCoverage(args: string[]): Promise<void> {
       ? report.gaps.some(g => g.severity !== 'info')
       : false
   const belowMin = minCoverage !== undefined && report.coveragePct < minCoverage
-  if (blocking || belowMin) process.exit(1)
+  // exitCode, not exit(): exiting at once cuts off output still queued for a pipe
+  if (blocking || belowMin) process.exitCode = 1
 }
 
 function judgeSetup(label: string): { apiKey: string; model: string; baseUrl?: string } {
@@ -204,24 +214,25 @@ async function runJudge(args: string[]): Promise<void> {
   const outcome = await analyzeDirectory(dir, { skipIgnores: false })
   let candidates = outcome.results.filter(r => JUDGEABLE.test(r.file))
   if (changedSince) {
-    const changed = changedFileSet(changedSince, dir)
-    candidates = candidates.filter(r => changed.has(r.file))
+    const isChanged = changedSinceFilter(changedSince, dir)
+    candidates = candidates.filter(r => isChanged(r.file))
   }
   const skipped = Math.max(0, candidates.length - maxFiles)
   candidates = candidates.slice(0, maxFiles)
 
   log(`\nTestpulse judge — ${candidates.length} file(s), model ${cfg.model}${skipped ? ` (${skipped} more skipped by --max-files)` : ''}\n`)
 
-  const cacheDir = useCache ? path.join(dir, '.testpulse', 'cache', 'judge') : undefined
+  const cacheDir = useCache ? defaultCacheDir() : undefined
+  const rootDir = reportRoot(dir)
   const judged: JudgedFile[] = []
   let judgeFailures = 0
   for (const c of candidates) {
     try {
-      const j = await judgeFile(c.file, c.issues, { ...cfg, cacheDir })
+      const j = await judgeFile(c.file, c.issues, { ...cfg, cacheDir, rootDir })
       if (j) judged.push(j)
     } catch (err) {
       judgeFailures++
-      console.error(`  ✗ ${path.relative(dir, c.file)}: ${err instanceof Error ? err.message : err}`)
+      console.error(`  ✗ ${oneLine(path.relative(dir, c.file))}: ${oneLine(err instanceof Error ? err.message : String(err))}`)
     }
   }
 
@@ -233,21 +244,22 @@ async function runJudge(args: string[]): Promise<void> {
     process.stdout.write(JSON.stringify({ averageScore: avg, evaluations: all }, null, 2) + '\n')
   } else {
     for (const j of judged) {
-      console.log(`  ${path.relative(dir, j.file)}${j.cached ? '  (cached)' : ''}`)
+      console.log(`  ${oneLine(path.relative(dir, j.file))}${j.cached ? '  (cached)' : ''}`)
       for (const e of j.evaluations) {
         const icon = e.score <= 2 ? '✗' : e.score === 3 ? '⚠' : '✓'
-        console.log(`    ${icon} ${e.score}/5 line ${e.line}: ${e.test_name}`)
-        console.log(`        ${e.reasoning}`)
-        for (const m of e.missing_cases) console.log(`        · missing: ${m}`)
-        if (e.score <= 2 && e.suggested_test) console.log(`        → ${e.suggested_test.split('\n').join('\n          ')}`)
+        console.log(`    ${icon} ${e.score}/5 line ${e.line}: ${oneLine(e.test_name)}`)
+        console.log(`        ${oneLine(e.reasoning)}`)
+        for (const m of e.missing_cases) console.log(`        · missing: ${oneLine(m)}`)
+        // every line of the snippet is prefixed, so none of it can be read as a CI command
+        if (e.score <= 2 && e.suggested_test) console.log(e.suggested_test.split(/\r?\n|\r/).map(l => `        → ${oneLine(l)}`).join('\n'))
       }
       console.log()
     }
     console.log(`Judge average: ${avg.toFixed(2)}/5 over ${all.length} test(s) · ${weak.length} weak (<=2)\n`)
   }
   // A gate must not pass because the judge could not run: any failed file is a tool error (exit 2), not a clean result.
-  if (judgeFailures > 0) { console.error(`judge: ${judgeFailures} file(s) could not be judged`); process.exit(2) }
-  if (minScore !== undefined && all.some(e => e.score < minScore)) process.exit(1)
+  if (judgeFailures > 0) { console.error(`judge: ${judgeFailures} file(s) could not be judged`); process.exitCode = 2 }
+  else if (minScore !== undefined && all.some(e => e.score < minScore)) process.exitCode = 1
 }
 
 async function runJudgeEval(args: string[]): Promise<void> {
@@ -256,7 +268,8 @@ async function runJudgeEval(args: string[]): Promise<void> {
   const dir = path.resolve(process.cwd(), dirArg ?? '.')
   const labels = JSON.parse(await readFile(labelsPath, 'utf-8')) as Array<{ file: string; name: string; score: number }>
   const cfg = judgeSetup('judge-eval')
-  const cacheDir = path.join(dir, '.testpulse', 'cache', 'judge')
+  const cacheDir = defaultCacheDir()
+  const rootDir = reportRoot(dir)
 
   const byFile = new Map<string, typeof labels>()
   for (const l of labels) byFile.set(l.file, [...(byFile.get(l.file) ?? []), l])
@@ -264,7 +277,7 @@ async function runJudgeEval(args: string[]): Promise<void> {
   let n = 0, exact = 0, within1 = 0, absErr = 0, missing = 0
   const confusion = new Map<string, number>()
   for (const [file, ls] of byFile) {
-    const j = await judgeFile(path.resolve(dir, file), [], { ...cfg, cacheDir })
+    const j = await judgeFile(path.resolve(dir, file), [], { ...cfg, cacheDir, rootDir })
     for (const l of ls) {
       const e = j?.evaluations.find(x => x.test_name === l.name)
       if (!e) { missing++; continue }
@@ -300,10 +313,10 @@ async function runAiCoverage(args: string[]): Promise<void> {
     return
   }
   console.log(`Detected: LLM-backed app${report.agentic ? ' with tool use / agents' : ''}\n`)
-  for (const c of report.covered) console.log(`  ✓ ${c}`)
-  for (const g of report.gaps) console.log(`  ${g.severity === 'critical' ? '✗' : '⚠'} [${g.check}] (OWASP ${g.owasp}) ${g.detail}`)
+  for (const c of report.covered) console.log(`  ✓ ${oneLine(c)}`)
+  for (const g of report.gaps) console.log(`  ${g.severity === 'critical' ? '✗' : '⚠'} [${g.check}] (OWASP ${g.owasp}) ${oneLine(g.detail)}`)
   console.log()
-  if (failOn && report.gaps.some(g => g.severity === 'critical')) process.exit(1)
+  if (failOn && report.gaps.some(g => g.severity === 'critical')) process.exitCode = 1
 }
 
 async function runAuditMcp(args: string[]): Promise<void> {
@@ -346,11 +359,11 @@ async function runAuditMcp(args: string[]): Promise<void> {
   console.log(`\nTestpulse — MCP audit: ${tools.length} tool(s)\n`)
   const order = { critical: 0, warning: 1, info: 2 } as const
   for (const f of [...findings].sort((a, b) => order[a.severity] - order[b.severity])) {
-    console.log(`  ${f.severity === 'critical' ? '✗' : f.severity === 'warning' ? '⚠' : 'ℹ'} [${f.check}] ${f.tool}: ${f.detail}`)
+    console.log(`  ${f.severity === 'critical' ? '✗' : f.severity === 'warning' ? '⚠' : 'ℹ'} [${f.check}] ${oneLine(f.tool)}: ${oneLine(f.detail)}`)
   }
   if (findings.length === 0) console.log('  No findings.')
   console.log()
-  if (failOn && findings.some(f => f.severity === 'critical')) process.exit(1)
+  if (failOn && findings.some(f => f.severity === 'critical')) process.exitCode = 1
 }
 
 async function runIngestDocs(args: string[]): Promise<void> {
@@ -543,7 +556,8 @@ function parseAnalyseArgs(argv: string[]): AnalyseArgs {
 
 async function runAnalyse(argv: string[]): Promise<void> {
   const args = parseAnalyseArgs(argv)
-  const absolutePath = path.resolve(process.cwd(), args.path)
+  // resolved through symlinks, like the git root that report paths are made relative to
+  const absolutePath = canonical(path.resolve(process.cwd(), args.path))
 
   const machine = args.format !== 'text'
   // machine-readable output goes to stdout when no --output: keep logs on stderr
@@ -556,8 +570,8 @@ async function runAnalyse(argv: string[]): Promise<void> {
   const outcome = await analyzeDirectory(absolutePath, { skipIgnores: args.skipIgnores })
 
   if (args.changedSince) {
-    const changed = changedFileSet(args.changedSince, absolutePath)
-    outcome.results = outcome.results.filter(r => changed.has(r.file))
+    const isChanged = changedSinceFilter(args.changedSince, absolutePath)
+    outcome.results = outcome.results.filter(r => isChanged(r.file))
     log(`Changed since ${args.changedSince}: ${outcome.results.length} analysed file(s) in diff\n`)
   }
 
@@ -603,16 +617,18 @@ async function runAnalyse(argv: string[]): Promise<void> {
         projectSlug: args.project,
         endpoints: outcome.endpoints,
         scenarioResults,
+        rootDir: reportRoot(absolutePath),
         token: args.token
       })
     } catch (err) {
       console.error(err instanceof Error ? err.message : err)
-      process.exit(2)
+      process.exitCode = 2
+      return
     }
   }
 
   console.log = realLog
-  if (summary.critical > 0 && !args.noExit) process.exit(1)
+  if (summary.critical > 0 && !args.noExit) process.exitCode = 1
 }
 
 const raw = process.argv.slice(2)

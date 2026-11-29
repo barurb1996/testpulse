@@ -2,6 +2,7 @@ import { parse, simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { EndpointCoverage } from '../types.js'
 import { classifyOutcome } from '../security/classify.js'
+import { isJsxFile } from './jsx.js'
 
 const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head'])
 const REQUEST_NAMES = /^(request|api|apiContext|apiRequest|apiClient|client)$/i
@@ -59,7 +60,7 @@ const STATUS_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual'])
 export function extractPlaywrightEndpoints(source: string, filePath: string): EndpointCoverage[] {
   let ast: TSESTree.Program
   try {
-    ast = parse(source, { loc: true, range: true, jsx: false })
+    ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
   } catch {
     return []
   }

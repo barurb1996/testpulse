@@ -1,4 +1,5 @@
-import { execFileSync } from 'child_process'
+import { execFile } from 'child_process'
+import { promisify } from 'util'
 import { mkdtemp, rm } from 'fs/promises'
 import path from 'path'
 import os from 'os'
@@ -6,12 +7,16 @@ import type { FastifyInstance } from 'fastify'
 import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
-import { projects, runs, issues, runEndpoints, scenarioRuns } from '../db/schema.js'
+import { projects, projectDocs, runs } from '../db/schema.js'
+import { storeRun } from '../db/store-run.js'
+import { summarizeScan } from '../scan-report.js'
 import { requireAdmin } from '../gate.js'
 import { loadCli } from '../cli-modules.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
-import { SAFE_BRANCH, SAFE_REL_PATH, assertSafeRepoUrl, resolveInside, sanitizeError } from '../scan-safety.js'
+import { SAFE_BRANCH, SAFE_REL_PATH, assertSafeRepoUrl, pinnedResolve, resolveInside, resolveSafeRepoUrl, sameOrigin, sanitizeError } from '../scan-safety.js'
 
+/** Asynchronous: a clone can take minutes and must not stall every other request. */
+const git = promisify(execFile)
 
 let scanInProgress = false
 
@@ -23,7 +28,7 @@ export async function scanRoutes(app: FastifyInstance) {
     if (!project) { reply.code(404); return { error: 'not found' } }
 
     const body = z.object({
-      repoUrl: z.string().url().max(500).optional(),
+      repoUrl: z.string().url().max(500).optional().or(z.literal('')),
       repoToken: z.string().max(500).optional(),
       repoBranch: z.string().regex(SAFE_BRANCH).optional(),
       testPath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal('')),
@@ -45,6 +50,9 @@ export async function scanRoutes(app: FastifyInstance) {
         }
       }
     }
+
+    // never send the stored token to a different server than the one it was entered for
+    if (body.data.repoUrl && !body.data.repoToken && !sameOrigin(project.repoUrl, body.data.repoUrl)) updates.repoToken = null
 
     if (Object.keys(updates).length > 0) {
       await db.update(projects).set(updates).where(eq(projects.id, project.id))
@@ -82,18 +90,23 @@ export async function scanRoutes(app: FastifyInstance) {
     if (scanInProgress) { reply.code(429); return { error: 'another scan is already running; try again shortly' } }
     scanInProgress = true
 
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'testpulse-scan-'))
+    let tmpDir: string | null = null
     const log: string[] = []
-    const rawToken = decryptIfNeeded(project.repoToken)
+    let rawToken: string | null = null
 
+    // everything after taking the lock is inside try, so a failure can never leave it held
     try {
+      tmpDir = await mkdtemp(path.join(os.tmpdir(), 'testpulse-scan-'))
+      rawToken = decryptIfNeeded(project.repoToken)
+      if (project.repoToken && !rawToken) { reply.code(500); return { error: 'The stored access token cannot be decrypted. Enter it again.' } }
       const branch = project.repoBranch ?? 'main'
       if (!/^[a-zA-Z0-9_./-]+$/.test(branch)) {
         reply.code(400)
         return { error: `Invalid branch name "${branch}" — only alphanumeric, dots, slashes, dashes, underscores allowed` }
       }
 
-      const repoUrl = (await assertSafeRepoUrl(project.repoUrl!)).toString()
+      const target = await resolveSafeRepoUrl(project.repoUrl!)
+      const repoUrl = target.url.toString()
 
       // Credentials go via git config in the environment, never in argv or the URL (both leak through logs / `ps`).
       const gitConfig: Array<[string, string]> = [
@@ -101,7 +114,8 @@ export async function scanRoutes(app: FastifyInstance) {
         ['protocol.file.allow', 'never'],
         ['protocol.ext.allow', 'never'],
         ['http.followRedirects', 'false'],
-        ['advice.detachedHead', 'false']
+        ['advice.detachedHead', 'false'],
+        ...pinnedResolve(target.url, target.addresses)
       ]
       if (rawToken) gitConfig.push(['http.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${rawToken}`).toString('base64')}`])
       const gitEnv: NodeJS.ProcessEnv = {
@@ -115,99 +129,56 @@ export async function scanRoutes(app: FastifyInstance) {
       gitConfig.forEach(([k, v], i) => { gitEnv[`GIT_CONFIG_KEY_${i}`] = k; gitEnv[`GIT_CONFIG_VALUE_${i}`] = v })
 
       log.push(`Cloning ${project.repoUrl} (branch: ${branch})…`)
-      execFileSync('git', ['clone', '--depth', '1', '--single-branch', '--no-tags', '--branch', branch, '--', repoUrl, `${tmpDir}/repo`], {
+      await git('git', ['clone', '--depth', '1', '--single-branch', '--no-tags', '--branch', branch, '--', repoUrl, `${tmpDir}/repo`], {
         timeout: 120_000,
-        stdio: 'pipe',
         env: gitEnv,
         maxBuffer: 10 * 1024 * 1024
       })
       log.push('Clone complete.')
 
-      const repoRoot = path.join(tmpDir, 'repo')
+      const repoRoot = await resolveInside(tmpDir, 'repo')
       const testDir = await resolveInside(repoRoot, project.testPath ?? '.')
       const appDir = project.appCodePath ? await resolveInside(repoRoot, project.appCodePath) : null
       if (project.junitPath && !SAFE_REL_PATH.test(project.junitPath)) throw new Error('junitPath escapes the repository')
 
       let commitSha: string | null = null
       try {
-        commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitEnv }).toString().trim().slice(0, 12)
+        commitSha = (await git('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitEnv })).stdout.trim().slice(0, 12)
       } catch { /* ignore */ }
 
       // Dynamic import CLI modules (they're in the same monorepo — CLI must be built first)
-      const { analyzeDirectory, scanCodebase, loadJunitResults } = await loadCli()
+      const { analyzeDirectory, scanCodebase, loadJunitResults, computeScore } = await loadCli()
 
       // 1. Static analysis
       log.push(`Analysing tests in ${project.testPath ?? '.'}…`)
       const outcome = await analyzeDirectory(testDir, {})
-      const totalIssues = outcome.results.reduce((a: number, r: { issues: unknown[] }) => a + r.issues.length, 0)
-      const critical = outcome.results.flatMap((r: { issues: Array<{ severity: string }> }) => r.issues).filter((i: { severity: string }) => i.severity === 'critical').length
-      const score = Math.max(0, 100 - (critical * 10) - ((totalIssues - critical) * 3))
-      const filesScanned = outcome.results.length
+      const report = summarizeScan(outcome, repoRoot, computeScore)
+      const { score, critical, filesScanned } = report
+      const totalIssues = report.issues.length
 
       log.push(`Found ${totalIssues} issues (${critical} critical) across ${filesScanned} files. Score: ${score}/100`)
 
-      // 2. Store run
-      const [run] = await db.insert(runs).values({
-        projectId: project.id,
-        commitSha,
-        branch,
-        score,
-        totalIssues,
-        criticalIssues: critical,
-        filesScanned
-      }).returning()
-
-      // Store issues
-      const allIssues = outcome.results.flatMap((r: { file: string; issues: Array<{ line: number; rule: string; severity: string; message: string; fingerprint?: string; scenarioName?: string }> }) =>
-        r.issues.map((i) => ({
-          runId: run.id,
-          file: r.file,
-          line: i.line,
-          rule: i.rule,
-          severity: i.severity,
-          message: i.message,
-          fingerprint: i.fingerprint ?? null,
-          scenarioName: i.scenarioName ?? null
-        }))
-      )
-      if (allIssues.length > 0) {
-        await db.insert(issues).values(allIssues)
-      }
-
-      // Store endpoints
-      if (outcome.endpoints && outcome.endpoints.length > 0) {
-        await db.insert(runEndpoints).values(outcome.endpoints.map((e: { verb: string; path: string; file?: string; line?: number; scenarioName?: string }) => ({
-          runId: run.id,
-          verb: e.verb,
-          path: e.path,
-          file: e.file,
-          line: e.line,
-          scenarioName: e.scenarioName
-        })))
-        log.push(`Extracted ${outcome.endpoints.length} endpoint references.`)
-      }
-
-      // 3. JUnit XML (if path configured)
+      // 2. JUnit XML (if path configured)
+      let scenarios: Awaited<ReturnType<typeof loadJunitResults>>['results'] = []
       if (project.junitPath) {
         try {
           const junit = await loadJunitResults(repoRoot, project.junitPath)
-          if (junit.results.length > 0) {
-            await db.insert(scenarioRuns).values(junit.results.map((s: { suite: string; name: string; classname: string | null; status: string; durationMs: number | null; failureMessage: string | null; failureDetail: string | null }) => ({
-              runId: run.id,
-              suite: s.suite,
-              name: s.name,
-              classname: s.classname,
-              status: s.status,
-              durationMs: s.durationMs,
-              failureMessage: s.failureMessage,
-              failureDetail: s.failureDetail
-            })))
-            log.push(`JUnit: ${junit.files.length} files, ${junit.results.length} scenarios ingested.`)
-          }
+          for (const file of junit.files) await resolveInside(repoRoot, file)
+          scenarios = junit.results
+          log.push(`JUnit: ${junit.files.length} files, ${junit.results.length} scenarios found.`)
         } catch (err) {
           log.push(`JUnit parse error: ${err instanceof Error ? err.message : String(err)}`)
         }
       }
+
+      // 3. Store the run
+      const run = await storeRun({
+        run: { projectId: project.id, commitSha, branch, score, totalIssues, criticalIssues: critical, filesScanned },
+        issues: report.issues,
+        endpoints: report.endpoints,
+        scenarios
+      })
+      if (report.endpoints.length > 0) log.push(`Extracted ${report.endpoints.length} endpoint references.`)
 
       // 4. Codebase scan (if appCodePath configured)
       if (appDir && body.scanCodebase !== false) {
@@ -215,7 +186,6 @@ export async function scanRoutes(app: FastifyInstance) {
           const codeFiles = await scanCodebase(appDir)
           log.push(`Codebase scan: found ${codeFiles.length} app source files.`)
           // Store as project_docs (raw mode)
-          const { projectDocs } = await import('../db/schema.js')
           for (const f of codeFiles.slice(0, 100)) {
             const filename = `[codebase] ${f.relativePath}`
             const chunks = [{ index: 0, heading: `[${f.layer.toUpperCase()}] ${f.relativePath}`, text: f.content.slice(0, 50_000) }]
@@ -262,7 +232,7 @@ export async function scanRoutes(app: FastifyInstance) {
       return { error: 'Scan failed. Check server logs for details.' }
     } finally {
       scanInProgress = false
-      try { await rm(tmpDir, { recursive: true, force: true }) } catch { /* cleanup best-effort */ }
+      if (tmpDir) { try { await rm(tmpDir, { recursive: true, force: true }) } catch { /* cleanup best-effort */ } }
     }
   })
 }

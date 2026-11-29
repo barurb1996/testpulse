@@ -46,9 +46,17 @@ export async function fetchRuns(project: string, limit = 50): Promise<Run[]> {
   return data.runs
 }
 
+/** The server's explanation when it gives one, otherwise the status code. */
+export async function ensureOk(res: Response): Promise<void> {
+  if (res.ok) return
+  const body = await res.json().catch(() => null) as { error?: string } | null
+  throw new Error(body?.error ?? `API ${res.status}`)
+}
+
 export interface ProjectSummary {
   slug: string
   name: string
+  hasSlackWebhook: boolean
   runCount: number
   lastRunAt: string | null
   latestScore: number | null
@@ -140,6 +148,7 @@ export interface GapAnalyzeResult {
   cached: number
   failed?: number
   skippedByBlock?: number
+  skippedByLimit?: number
   errors?: string[]
   total: number
   message?: string
@@ -147,14 +156,9 @@ export interface GapAnalyzeResult {
   dryRun?: boolean
   wouldAnalyse?: number
   model?: string
-  payloads?: Array<{
-    verb: string
-    path: string
-    summary: string | null
-    operationId: string | null
-    domain: string | null
-    existingScenarios: string[]
-  }>
+  /** Dry run only: the system prompt and the exact message that would be sent for each endpoint. */
+  system?: string
+  payloads?: Array<{ verb: string; path: string; message: string }>
 }
 
 export async function fetchGapSuggestions(projectSlug: string): Promise<GapSuggestion[]> {
@@ -294,7 +298,7 @@ export async function updateProject(
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(input)
   })
-  if (!res.ok) throw new Error(`API ${res.status}`)
+  await ensureOk(res)
 }
 
 export async function fetchFlaky(projectSlug: string): Promise<FlakyReport> {
@@ -398,7 +402,7 @@ export async function fetchProjectDocs(projectSlug: string): Promise<ProjectDoc[
 }
 
 export async function deleteProjectDoc(projectSlug: string, docId: string): Promise<void> {
-  await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/docs/${encodeURIComponent(docId)}`, { method: 'DELETE' })
+  await ensureOk(await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/docs/${encodeURIComponent(docId)}`, { method: 'DELETE' }))
 }
 
 export async function fetchHealth(projectSlug: string): Promise<HealthReport> {

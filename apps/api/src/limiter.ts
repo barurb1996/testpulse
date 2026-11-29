@@ -36,6 +36,7 @@ export class FailureLimiter {
 
   /** Seconds until the caller may retry, or 0 when allowed. */
   retryAfter(ip: string): number {
+    this.guardMemory()
     const t = this.now()
     const until = Math.max(this.bucket(`ip:${ip}`).lockedUntil, this.bucket('global').lockedUntil)
     return until > t ? Math.ceil((until - t) / 1000) : 0
@@ -49,7 +50,15 @@ export class FailureLimiter {
     const global = this.bucket('global')
     global.count++
     if (global.count >= this.globalMax) global.lockedUntil = t + this.lockMs
-    if (this.buckets.size > 10_000) this.buckets.clear() // memory guard against IP-spray
+    this.guardMemory()
+  }
+
+  /** Memory guard against IP-spray. The global bucket survives, so spraying addresses cannot lift the global lock. */
+  private guardMemory(): void {
+    if (this.buckets.size <= 10_000) return
+    const global = this.buckets.get('global')
+    this.buckets.clear()
+    if (global) this.buckets.set('global', global)
   }
 
   recordSuccess(ip: string): void {

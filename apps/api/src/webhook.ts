@@ -15,6 +15,11 @@ export function isAllowedWebhookUrl(raw: string): boolean {
   }
 }
 
+/** Test, branch and project names are data: without escaping, `<!channel>` in a test name would page everyone. */
+export function slackText(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
 export async function postWebhook(url: string, body: unknown): Promise<Response> {
   if (!isAllowedWebhookUrl(url)) throw new Error('webhook host is not allowed')
   return fetch(url, {

@@ -77,8 +77,12 @@ runs:
         if [ "$IN_UPLOAD_SARIF" = "true" ]; then
           node "$ACTION_PATH/packages/cli/dist/index.js" "$IN_PATH" "${EXTRA[@]}" --format sarif --output testpulse.sarif --no-exit > /dev/null || true
         fi
+        # the output quotes the code under test: stop the runner from reading ::commands out of it
+        resume=$(cat /proc/sys/kernel/random/uuid)
+        echo "::stop-commands::$resume"
         node "$ACTION_PATH/packages/cli/dist/index.js" "$IN_PATH" "${EXTRA[@]}" | tee testpulse.out
         rc=${PIPESTATUS[0]}
+        echo "::$resume::"
         set -e
 
         score=$(grep -oP 'Quality score: \K[0-9]+' testpulse.out || echo 0)
@@ -88,7 +92,7 @@ runs:
         echo "rc=$rc"             >> "$GITHUB_OUTPUT"
 
     - name: Upload SARIF
-      if: inputs.upload-sarif == 'true'
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' }}
       uses: github/codeql-action/upload-sarif@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3
       with:
         sarif_file: ${{ github.workspace }}/testpulse.sarif
@@ -115,9 +119,9 @@ runs:
           echo ""
           echo '<details><summary>Full output</summary>'
           echo ""
-          echo '```'
+          echo '``````````'
           cat testpulse.out
-          echo '```'
+          echo '``````````'
           echo ""
           echo '</details>'
         } > comment.md

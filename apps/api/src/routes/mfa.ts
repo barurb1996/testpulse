@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyReply } from 'fastify'
 import { requireAdmin } from '../gate.js'
 import { loginLimiter } from '../limiter.js'
 import * as OTPAuth from 'otpauth'
@@ -57,6 +57,16 @@ export async function verifyMfaCode(code: string | undefined): Promise<boolean> 
   return true
 }
 
+/** A code is six digits, so guessing it must be limited here exactly as at login, session or not. */
+function lockedOut(ip: string, reply: FastifyReply): boolean {
+  const retry = loginLimiter.retryAfter(ip)
+  if (retry <= 0) return false
+  reply.header('retry-after', String(retry)).code(429)
+  return true
+}
+
+const LOCKED = { error: 'Too many failed attempts. Try again later.' }
+
 export async function mfaRoutes(app: FastifyInstance) {
   app.get('/api/admin/mfa/status', async () => {
     const settings = await getSettings()
@@ -103,6 +113,7 @@ export async function mfaRoutes(app: FastifyInstance) {
 
   app.post('/api/admin/mfa/enable', async (req, reply) => {
     if (!requireAdmin(req, reply)) return
+    if (lockedOut(req.ip, reply)) return LOCKED
     const { code } = (req.body ?? {}) as { code?: string }
     if (!code) { reply.code(400); return { error: 'code required' } }
 
@@ -124,6 +135,7 @@ export async function mfaRoutes(app: FastifyInstance) {
 
   app.post('/api/admin/mfa/disable', async (req, reply) => {
     if (!requireAdmin(req, reply)) return
+    if (lockedOut(req.ip, reply)) return LOCKED
     const { code } = (req.body ?? {}) as { code?: string }
     if (!(await verifyMfaCode(code))) { loginLimiter.recordFailure(req.ip); reply.code(403); return { error: 'MFA code required to disable' } }
 
