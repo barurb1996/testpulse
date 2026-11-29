@@ -7,6 +7,8 @@ import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
 import { isAllowedWebhookUrl, postWebhook, slackText } from '../webhook.js'
 import { requireAdmin, requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
+import { storeRun } from '../db/store-run.js'
+import { chunked } from '../db/chunks.js'
 
 const intakeSchema = z.object({
   projectSlug: z.string().min(1),
@@ -351,52 +353,20 @@ export async function runsRoutes(app: FastifyInstance) {
 
     const critical = body.issues.filter(i => i.severity === 'critical').length
 
-    const [run] = await db.insert(runs).values({
-      projectId: project.id,
-      commitSha: body.commitSha,
-      branch: body.branch,
-      score: body.score,
-      totalIssues: body.issues.length,
-      criticalIssues: critical,
-      filesScanned: body.filesScanned
-    }).returning()
-
-    if (body.issues.length > 0) {
-      await db.insert(issues).values(body.issues.map(i => ({
-        runId: run.id,
-        file: i.file,
-        line: i.line,
-        rule: i.rule,
-        severity: i.severity,
-        message: i.message,
-        fingerprint: i.fingerprint,
-        scenarioName: i.scenarioName
-      })))
-    }
-
-    if (body.endpoints && body.endpoints.length > 0) {
-      await db.insert(runEndpoints).values(body.endpoints.map(e => ({
-        runId: run.id,
-        verb: e.verb,
-        path: e.path,
-        file: e.file,
-        line: e.line,
-        scenarioName: e.scenarioName
-      })))
-    }
-
-    if (body.scenarioResults && body.scenarioResults.length > 0) {
-      await db.insert(scenarioRuns).values(body.scenarioResults.map(s => ({
-        runId: run.id,
-        suite: s.suite,
-        name: s.name,
-        classname: s.classname ?? null,
-        status: s.status,
-        durationMs: s.durationMs ?? null,
-        failureMessage: s.failureMessage ?? null,
-        failureDetail: s.failureDetail ?? null
-      })))
-    }
+    const run = await storeRun({
+      run: {
+        projectId: project.id,
+        commitSha: body.commitSha,
+        branch: body.branch,
+        score: body.score,
+        totalIssues: body.issues.length,
+        criticalIssues: critical,
+        filesScanned: body.filesScanned
+      },
+      issues: body.issues,
+      endpoints: (body.endpoints ?? []).map(({ via: _via, ...e }) => e),
+      scenarios: body.scenarioResults ?? []
+    })
 
     try {
       const runCreatedAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
@@ -1114,9 +1084,15 @@ export async function runsRoutes(app: FastifyInstance) {
       .where(eq(coverageTargets.projectId, project.id))
     const existingKeys = new Set(existing.map(e => `${e.verb} ${e.path}`))
 
-    const toInsert = parsed.data.targets.filter(t => !existingKeys.has(`${t.verb.toUpperCase()} ${t.path}`))
-    if (toInsert.length > 0) {
-      await db.insert(coverageTargets).values(toInsert.map(t => ({
+    // one entry per verb and path, also within this upload
+    const toInsert = parsed.data.targets.filter(t => {
+      const key = `${t.verb.toUpperCase()} ${t.path}`
+      if (existingKeys.has(key)) return false
+      existingKeys.add(key)
+      return true
+    })
+    for (const batch of chunked(toInsert)) {
+      await db.insert(coverageTargets).values(batch.map(t => ({
         projectId: project.id,
         verb: t.verb.toUpperCase(),
         path: t.path,

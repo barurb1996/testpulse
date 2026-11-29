@@ -207,6 +207,13 @@ test('brute force: 5 failures lock the address, even for the right password', { 
   } finally { loginLimiter.reset() }
 })
 
+test('a large push is stored completely', { skip }, async () => {
+  const issues = Array.from({ length: 9000 }, (_, i) => ({ file: 'a.spec.ts', line: i + 1, rule: 'no-assertion', severity: 'info', message: 'm' }))
+  const pushed = await call('POST', '/api/runs', { token: tokenA, body: { projectSlug: slugA, score: 10, filesScanned: 1, issues } })
+  assert.equal(pushed.status, 201)
+  assert.equal((await call('GET', `/api/runs/${pushed.body.runId}`, { token: tokenA })).body.issues.length, 9000)
+})
+
 test('errors do not leak internals', { skip }, async () => {
   const res = await call('GET', '/api/runs/not-a-uuid', { token: adminToken })
   assert.ok([400, 404, 500].includes(res.status))
