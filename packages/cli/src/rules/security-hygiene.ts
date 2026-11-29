@@ -1,4 +1,7 @@
 import type { Issue } from '../types.js'
+import { PROVIDER_SECRET_PATTERNS, redactSecrets } from '../utils/redact.js'
+
+export { redactSecrets }
 
 export interface HygieneOptions {
   productionDomains?: string[]
@@ -22,18 +25,14 @@ function isCommentLine(trimmed: string): boolean {
 // ── hardcoded-secret ────────────────────────────────────────────────────────
 
 const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
-  { name: 'AWS access key', re: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/ },
-  { name: 'GitHub token', re: /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/ },
-  { name: 'GitHub fine-grained token', re: /\bgithub_pat_[A-Za-z0-9_]{50,}\b/ },
-  { name: 'Stripe live key', re: /\b(sk|rk)_live_[A-Za-z0-9]{16,}\b/ },
-  { name: 'Slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
-  { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { name: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
-  { name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  ...PROVIDER_SECRET_PATTERNS,
   { name: 'private key block', re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
 ]
 
-const PASSWORD_ASSIGN = /\b(password|passwd|pwd|secret|client_secret|api[_-]?key|auth[_-]?token)\b\s*[:=]\s*(['"])([^'"\s]{8,})\2/i
+// the key may be quoted (JSON) and the declaration typed (`const password: string = '…'`)
+const PASSWORD_ASSIGN = /\b(password|passwd|pwd|secret|client_secret|api[_-]?key|auth[_-]?token)\b["']?\s{0,5}(?::\s{0,5}string\s{0,5})?[:=]\s*(['"])([^'"\s]{8,})\2/i
+/** `Basic <base64 of user:password>` */
+const BASIC_CREDENTIAL = /\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})/
 /** Obvious stand-ins: a value that says it is fake, or a trivial sequence, is not a leaked credential. */
 const FAKE_WORD = /fake|dummy|mock|sample|example|placeholder|invalid|not[-_ ]?real|testing|\btest/i
 const TRIVIAL_VALUE = /^(?:0?1234567890?|0123456789|(\d)\1+|abcdefgh\w*|qwerty\w*|asdf\w*)$/i
@@ -73,6 +72,21 @@ export const hardcodedSecret: LineRule = (line, lineNo) => {
       }]
     }
   }
+  const basic = BASIC_CREDENTIAL.exec(line)
+  if (basic) {
+    const decoded = Buffer.from(basic[1], 'base64').toString('utf-8')
+    // only a printable `user:password` pair counts; other base64 after the word "Basic" is not a credential
+    if (/^[\x20-\x7e]{1,100}:[\x20-\x7e]{3,200}$/.test(decoded) && !FAKE_WORD.test(decoded) && !isPlaceholderValue(decoded.slice(decoded.indexOf(':') + 1))) {
+      return [{
+        rule: 'hardcoded-secret',
+        severity: 'critical',
+        message: `Hardcoded Basic auth credential in test code (${basic[1].length} chars)`,
+        line: lineNo,
+        category: 'security-hygiene',
+        suggestion: 'Move the credential to an env var / secret store and rotate it — it is now in git history'
+      }]
+    }
+  }
   const pw = PASSWORD_ASSIGN.exec(line)
   if (pw) {
     const value = pw[3]
@@ -88,18 +102,6 @@ export const hardcodedSecret: LineRule = (line, lineNo) => {
     }
   }
   return []
-}
-
-/** Replace anything that looks like a credential before text leaves the machine. */
-export function redactSecrets(text: string): string {
-  let out = text
-  for (const { re } of SECRET_PATTERNS) {
-    out = out.replace(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'), '[REDACTED]')
-  }
-  return out.replace(
-    new RegExp(PASSWORD_ASSIGN.source, 'gi'),
-    (m, key: string, q: string, value: string) => (PLACEHOLDER.test(value) ? m : `${key}: ${q}[REDACTED]${q}`)
-  )
 }
 
 // ── tls-verification-disabled ───────────────────────────────────────────────
