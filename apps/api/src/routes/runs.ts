@@ -10,6 +10,8 @@ import { isUuid } from '../ids.js'
 import { storeRun } from '../db/store-run.js'
 import { chunked } from '../db/chunks.js'
 import { indexTargets } from '../path-match.js'
+import { recentRunIds } from '../db/history.js'
+import { intParam, percentile } from '../stats.js'
 
 const intakeSchema = z.object({
   projectSlug: z.string().min(1),
@@ -89,8 +91,7 @@ export async function computeHealthForRun(projectId: string, thisRunId: string, 
   const allScenariosUpTo = await db
     .select({ suite: scenarioRuns.suite, classname: scenarioRuns.classname, name: scenarioRuns.name, status: scenarioRuns.status })
     .from(scenarioRuns)
-    .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-    .where(and(eq(runs.projectId, projectId), lt(runs.createdAt, new Date(thisRunCreatedAt.getTime() + 1))))
+    .where(inArray(scenarioRuns.runId, recentRunIds(projectId, new Date(thisRunCreatedAt.getTime() + 1))))
   const keys = new Map<string, { passes: number; fails: number; appearances: number }>()
   for (const s of allScenariosUpTo) {
     const k = `${s.suite}::${s.classname ?? ''}::${s.name}`
@@ -523,7 +524,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const limit = Number((req.query as { limit?: string })?.limit ?? 15)
+    const limit = intParam((req.query as { limit?: string })?.limit, 15, 1, 100)
 
     const rows = await db
       .select({
@@ -534,8 +535,7 @@ export async function runsRoutes(app: FastifyInstance) {
         status: scenarioRuns.status
       })
       .from(scenarioRuns)
-      .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(scenarioRuns.runId, recentRunIds(project.id)))
 
     type Agg = { suite: string; name: string; classname: string | null; samples: number[]; appearances: number; fails: number }
     const agg = new Map<string, Agg>()
@@ -554,7 +554,7 @@ export async function runsRoutes(app: FastifyInstance) {
       const sorted = [...a.samples].sort((x, y) => x - y)
       const avg = Math.round(sorted.reduce((x, y) => x + y, 0) / sorted.length)
       const max = sorted[sorted.length - 1]
-      const p95 = sorted[Math.max(0, Math.floor(sorted.length * 0.95) - 1)]
+      const p95 = percentile(sorted, 95)
       return {
         suite: a.suite,
         name: a.name,
@@ -620,7 +620,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const minRuns = Number((req.query as { minRuns?: string })?.minRuns ?? 3)
+    const minRuns = intParam((req.query as { minRuns?: string })?.minRuns, 3, 2, 1000)
 
     const rows = await db
       .select({
@@ -634,7 +634,7 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(scenarioRuns)
       .innerJoin(runs, eq(scenarioRuns.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
     type Key = string
@@ -1110,7 +1110,7 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(runEndpoints)
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
     const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
@@ -1174,7 +1174,7 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(runEndpoints)
       .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
     const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
@@ -1310,11 +1310,13 @@ export async function runsRoutes(app: FastifyInstance) {
     return { run, issues: enriched }
   })
 
-  app.get('/api/runs', async (req) => {
-    const query = z.object({
+  app.get('/api/runs', async (req, reply) => {
+    const parsed = z.object({
       project: z.string().optional(),
       limit: z.coerce.number().int().min(1).max(100).default(20)
-    }).parse(req.query)
+    }).safeParse(req.query)
+    if (!parsed.success) { reply.code(400); return { error: 'invalid query' } }
+    const query = parsed.data
 
     const where = query.project
       ? and(eq(projects.slug, query.project))

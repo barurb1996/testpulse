@@ -214,6 +214,13 @@ test('a large push is stored completely', { skip }, async () => {
   assert.equal((await call('GET', `/api/runs/${pushed.body.runId}`, { token: tokenA })).body.issues.length, 9000)
 })
 
+test('odd query parameters are answered, not crashed on; history views stay available', { skip }, async () => {
+  const get = (u: string) => call('GET', u, { token: tokenA })
+  assert.equal((await get(`/api/runs?project=${slugA}&limit=abc`)).status, 400)
+  for (const u of ['digest?days=abc', 'slowest?limit=abc', 'flaky?minRuns=abc', 'health', 'coverage', 'coverage-history', 'coverage-trend'])
+    assert.equal((await get(`/api/projects/${slugA}/${u}`)).status, 200, u)
+})
+
 test('errors do not leak internals', { skip }, async () => {
   const res = await call('GET', '/api/runs/not-a-uuid', { token: adminToken })
   assert.ok([400, 404, 500].includes(res.status))
