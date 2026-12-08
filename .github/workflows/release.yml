@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish; must equal packages/cli/package.json (e.g. 0.4.0)'
+        description: 'Version to publish; must equal packages/cli/package.json (e.g. 0.4.1)'
         required: true
         type: string
 
@@ -34,7 +34,7 @@ jobs:
           version: 10
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24 # trusted publishing needs npm 11.5.1+; Node 22 ships npm 10
           registry-url: https://registry.npmjs.org
           cache: pnpm
       - name: Version input must match the package

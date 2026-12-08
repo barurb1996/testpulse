@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-08
+
+Security and accuracy fixes for the CLI, the GitHub Action and the self-hosted dashboard.
+
+**Before upgrading:** the quality gate may now fail where it passed before. It detects more credentials, reports `test.describe.only`, and analyses `.tsx`/`.jsx` specs that were silently skipped. The Action's default `~0.4.0` picks up this version automatically; the fixes to the Action itself need `@v0.4.1`.
 
 ### Security — update self-hosted servers
 - **Authentication bypass fixed.** The API authorized requests by their raw URL while the router decodes it, so anonymous callers could read and change project data, and project tokens could reach some admin-only routes. `PATCH /api/projects/:slug` also returned the stored repository token and Slack webhook (encrypted when `ENCRYPTION_KEY` is set, otherwise in clear). If untrusted people could reach the server: update, check that the configured webhook is yours, and without `ENCRYPTION_KEY` replace the repository token and webhook. Project API tokens were not exposed.
