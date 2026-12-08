@@ -67,7 +67,7 @@ The full list is in [docs/RULES.md](docs/RULES.md) (51 rules, generated from the
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: barurb1996/testpulse@v0.4.0
+- uses: barurb1996/testpulse@v0.4.1
   with:
     path: ./e2e
     project: my-project
