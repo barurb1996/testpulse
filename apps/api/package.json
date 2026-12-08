@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.13.0",
+    "@anthropic-ai/sdk": "^1.16.0",
     "@fastify/cors": "^10.1.0",
     "@fastify/helmet": "^13.2.0",
     "@fastify/rate-limit": "^10.3.0",
