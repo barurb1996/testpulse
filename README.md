@@ -34,6 +34,8 @@ Quality score: 58/100 (grade D)
   Findings per 100 tests: 42 (0 critical, 5 warning, 0 info)
 ```
 
+`node_modules` and build output are skipped, and a file that cannot be parsed is listed as not checked rather than counted as clean.
+
 That is real output on one of the AI-written fixtures in this repo (long lines wrapped, three findings omitted; the score is a density, weighted findings per test, so it does not collapse to 0 on a big suite). The exit code is 1 when a critical issue is found (`--no-exit` to disable), so it works as a CI gate. Needs Node 20 or newer.
 
 ## What it finds
@@ -70,12 +72,11 @@ The full list is in [docs/RULES.md](docs/RULES.md) (51 rules, generated from the
 - uses: barurb1996/testpulse@v0.4.1
   with:
     path: ./e2e
-    project: my-project
     min-score: 60
 ```
 
-Add `--format sarif --output testpulse.sarif` to get findings as GitHub code-scanning alerts, and `--changed-since origin/main` to report only
-files changed in the branch. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
+Add `upload-sarif: true` to get findings as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report
+only files changed in the branch. On the command line these are `--format sarif --output testpulse.sarif` and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
 
 ## Evidence, and its limits
 
@@ -96,7 +97,7 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 ## Privacy
 
 - Analysis runs **locally**. Nothing is uploaded unless you pass `--push` with the address of a server you run yourself.
-- `testpulse judge` is opt-in, uses **your** Anthropic API key, and sends test code only when you run that command, with credentials redacted first.
+- `testpulse judge` is opt-in, uses **your** Anthropic API key, and sends test code only when you run that command, with credentials redacted first (pattern based, so not a guarantee).
 - `audit-mcp --stdio` starts the command you give it on your machine, so only audit servers you would run anyway.
 
 ## More
